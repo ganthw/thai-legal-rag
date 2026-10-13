@@ -1,0 +1,645 @@
+<title>CBR-Chatbot</title>
+<style>
+  :root {
+    --white: #ffffff;
+    --black: #15161a;
+    --grey-50: #f7f7f8;
+    --grey-100: #eef0f2;
+    --grey-200: #e1e3e7;
+    --grey-400: #9a9da5;
+    --grey-600: #5b5e66;
+
+    --bg: var(--grey-50);
+    --surface: var(--white);
+    --surface-2: var(--grey-100);
+    --border: var(--grey-200);
+    --text-primary: var(--black);
+    --text-secondary: var(--grey-600);
+    --text-tertiary: var(--grey-400);
+
+    --accent: #2563eb;
+    --accent-strong: #1d4ed8;
+    --accent-soft: #e8f0fe;
+    --accent-contrast: #ffffff;
+
+    --solid-bg: var(--black);
+    --solid-fg: var(--white);
+
+    --shadow: 0 1px 2px rgba(20,20,24,.06), 0 8px 24px -12px rgba(20,20,24,.18);
+
+    --font-display: 'Bahnschrift', 'Segoe UI Semibold', 'Segoe UI', system-ui, sans-serif;
+    --font-body: 'Leelawadee UI', 'Noto Sans Thai', 'Segoe UI', system-ui, sans-serif;
+    --font-mono: 'Cascadia Code', 'Consolas', ui-monospace, 'SFMono-Regular', monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f1012;
+      --surface: #18191c;
+      --surface-2: #212226;
+      --border: #2c2d32;
+      --text-primary: #f1f1f2;
+      --text-secondary: #a6a8ae;
+      --text-tertiary: #6d6f76;
+
+      --accent: #5b8def;
+      --accent-strong: #7aa6f5;
+      --accent-soft: #16233d;
+      --accent-contrast: #0b1220;
+
+      --solid-bg: #e8e9ec;
+      --solid-fg: #15161a;
+
+      --shadow: 0 1px 2px rgba(0,0,0,.3), 0 8px 24px -12px rgba(0,0,0,.5);
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0f1012;
+    --surface: #18191c;
+    --surface-2: #212226;
+    --border: #2c2d32;
+    --text-primary: #f1f1f2;
+    --text-secondary: #a6a8ae;
+    --text-tertiary: #6d6f76;
+
+    --accent: #5b8def;
+    --accent-strong: #7aa6f5;
+    --accent-soft: #16233d;
+    --accent-contrast: #0b1220;
+
+    --solid-bg: #e8e9ec;
+    --solid-fg: #15161a;
+
+    --shadow: 0 1px 2px rgba(0,0,0,.3), 0 8px 24px -12px rgba(0,0,0,.5);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    font-size: 15px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  .tnum { font-variant-numeric: tabular-nums; }
+  button { font: inherit; color: inherit; }
+  input, textarea { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* ---------- App shell ---------- */
+  .app { height: 100vh; display: grid; grid-template-rows: auto 1fr; }
+
+  /* ---------- Header ---------- */
+  .topbar {
+    display: flex; align-items: center; gap: 16px;
+    padding: 10px 18px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    box-shadow: var(--shadow);
+    z-index: 5;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .brand .mark {
+    display: inline-grid; place-items: center; width: 30px; height: 30px;
+    border-radius: 8px; background: var(--solid-bg); color: var(--solid-fg); font-size: 1rem;
+  }
+  .brand .name {
+    font-family: var(--font-display); font-weight: 700; font-size: 1.2rem;
+    letter-spacing: .01em; color: var(--text-primary);
+  }
+  .brand .tag {
+    font-size: .68rem; color: var(--text-tertiary);
+    border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px;
+  }
+  .brand .tag.proto {
+    font-family: var(--font-mono); border-style: dashed; color: var(--text-primary);
+    border-color: var(--grey-400); letter-spacing: .04em;
+  }
+
+  .rail-toggle {
+    display: none; border: 1px solid var(--border); background: var(--surface-2);
+    border-radius: 8px; width: 34px; height: 34px; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .rail-toggle svg { width: 17px; height: 17px; }
+
+  .corpus-select {
+    display: flex; align-items: center; gap: 8px; padding: 7px 12px;
+    border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2);
+    font-size: .8rem; color: var(--text-secondary); cursor: pointer; max-width: 280px; overflow: hidden;
+  }
+  .corpus-select strong { color: var(--text-primary); font-weight: 600; }
+  .corpus-select svg { width: 14px; height: 14px; flex: none; color: var(--text-tertiary); }
+  .corpus-select span.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .tier-group {
+    display: flex; gap: 2px; background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 9px; padding: 2px; font-size: .75rem;
+  }
+  .tier-group button {
+    border: none; background: transparent; padding: 6px 10px; border-radius: 7px;
+    cursor: pointer; color: var(--text-secondary); position: relative;
+  }
+  .tier-group button.active { background: var(--accent); color: var(--accent-contrast); font-weight: 600; }
+  .tier-group .rec {
+    position: absolute; top: -8px; right: -6px; background: var(--solid-bg); color: var(--solid-fg);
+    font-size: .58rem; padding: 1px 5px; border-radius: 999px; font-weight: 700; letter-spacing: .02em;
+  }
+
+  .spacer { flex: 1; }
+
+  .compare-toggle {
+    display: flex; align-items: center; gap: 8px; border: 1px solid var(--border);
+    background: var(--surface-2); padding: 6px 12px 6px 8px; border-radius: 999px;
+    font-size: .76rem; color: var(--text-secondary); cursor: pointer; white-space: nowrap;
+  }
+  .compare-toggle .switch {
+    width: 30px; height: 18px; border-radius: 999px; background: var(--border);
+    position: relative; flex: none; transition: background .15s ease;
+  }
+  .compare-toggle .knob {
+    position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%;
+    background: var(--surface); box-shadow: 0 1px 2px rgba(0,0,0,.2); transition: transform .15s ease;
+  }
+  .compare-toggle[aria-pressed="true"] { color: var(--accent-strong); border-color: var(--accent); font-weight: 600; }
+  .compare-toggle[aria-pressed="true"] .switch { background: var(--accent); }
+  .compare-toggle[aria-pressed="true"] .knob { transform: translateX(12px); background: var(--accent-contrast); }
+
+  .status-chip {
+    display: flex; align-items: center; gap: 8px; padding: 6px 12px 6px 8px;
+    border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2);
+    font-family: var(--font-mono); font-size: .72rem; color: var(--text-secondary); white-space: nowrap;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-primary); box-shadow: 0 0 0 3px var(--surface-2); flex: none; }
+
+  /* ---------- Body layout: exactly two top-level regions ---------- */
+  .layout { display: grid; grid-template-columns: 260px 1fr; min-height: 0; }
+
+  /* ---------- Sidebar ---------- */
+  .sidebar { background: var(--surface); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+  .sidebar-scroll { flex: 1; overflow-y: auto; padding: 12px; }
+  .new-chat {
+    display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%;
+    padding: 10px 12px; border-radius: 9px; border: 1px solid var(--accent);
+    background: var(--accent-soft); color: var(--accent-strong); font-weight: 600; font-size: .85rem; cursor: pointer;
+  }
+  .new-chat svg { width: 15px; height: 15px; }
+
+  .search-box {
+    display: flex; align-items: center; gap: 7px; margin-top: 10px; padding: 8px 10px;
+    border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2);
+  }
+  .search-box svg { width: 14px; height: 14px; color: var(--text-tertiary); flex: none; }
+  .search-box input { border: none; background: transparent; outline: none; width: 100%; font-size: .8rem; color: var(--text-primary); }
+  .search-box input::placeholder { color: var(--text-tertiary); }
+
+  .conv-group-label {
+    font-family: var(--font-display); font-size: .68rem; text-transform: uppercase;
+    letter-spacing: .08em; color: var(--text-tertiary); margin: 18px 6px 6px;
+  }
+  .conv-item { display: flex; flex-direction: column; gap: 2px; padding: 9px 10px; border-radius: 8px; cursor: pointer; margin-bottom: 2px; }
+  .conv-item:hover { background: var(--surface-2); }
+  .conv-item.active { background: var(--surface-2); }
+  .conv-item .title { font-size: .82rem; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .conv-item.active .title { color: var(--text-primary); font-weight: 600; }
+  .conv-item .meta { font-size: .68rem; color: var(--text-tertiary); }
+
+  .sidebar-foot { border-top: 1px solid var(--border); padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .privacy-line { display: flex; align-items: center; gap: 7px; font-size: .7rem; color: var(--text-secondary); }
+  .privacy-line svg { width: 13px; height: 13px; color: var(--text-secondary); flex: none; }
+  .vram-bar { height: 5px; border-radius: 999px; background: var(--border); overflow: hidden; }
+  .vram-bar > span { display: block; height: 100%; width: 68%; background: var(--text-primary); border-radius: inherit; }
+  .vram-label { display: flex; justify-content: space-between; font-family: var(--font-mono); font-size: .65rem; color: var(--text-tertiary); }
+
+  /* ---------- Conversation region (middle-through-right) ---------- */
+  .chat-col { display: flex; flex-direction: column; min-height: 0; background: var(--bg); }
+
+  .pane-headers { display: flex; border-bottom: 1px solid var(--border); flex: none; }
+  .pane-headers[hidden] { display: none; }
+  .pane-header { flex: 1; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 6% 9px 20px; }
+  .pane-header + .pane-header { border-left: 1px solid var(--border); padding-left: 20px; }
+  .pane-header .pname { font-family: var(--font-mono); font-weight: 700; font-size: .78rem; color: var(--text-primary); }
+  .pane-header .ptag { font-size: .64rem; color: var(--text-tertiary); border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px; margin-left: 6px; }
+  .pane-header .pstat { font-family: var(--font-mono); font-size: .68rem; text-align: right; line-height: 1.4; }
+  .pane-header .pstat .pstat-label { display: block; font-family: var(--font-body); font-size: .62rem; color: var(--text-tertiary); }
+  .pane-header .pstat.good { color: var(--text-primary); font-weight: 700; }
+  .pane-header .pstat.warn { color: var(--text-secondary); }
+
+  .panes { flex: 1; display: flex; min-height: 0; }
+  .pane { flex: 1; min-width: 0; overflow-y: auto; padding: 22px 6% 10px; display: flex; flex-direction: column; gap: 20px; }
+  .pane[hidden] { display: none; }
+  .pane + .pane { border-left: 1px solid var(--border); }
+
+  .msg-row { display: flex; gap: 12px; max-width: 640px; }
+  .msg-row.user { align-self: flex-end; flex-direction: row-reverse; }
+  .avatar {
+    width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center;
+    font-size: .78rem; font-weight: 700; flex: none; font-family: var(--font-display);
+  }
+  .avatar.bot { background: var(--solid-bg); color: var(--solid-fg); }
+  .avatar.user { background: var(--surface-2); border: 1px solid var(--border); color: var(--text-secondary); }
+
+  .bubble-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .msg-row.user .bubble-col { align-items: flex-end; }
+
+  .bubble { padding: 11px 14px; border-radius: 13px; font-size: .89rem; line-height: 1.72; }
+  .msg-row.bot .bubble { background: var(--surface); border: 1px solid var(--border); border-top-left-radius: 4px; }
+  .msg-row.user .bubble { background: var(--solid-bg); color: var(--solid-fg); border-top-right-radius: 4px; }
+  .bubble p { margin: 0 0 9px; }
+  .bubble p:last-child { margin-bottom: 0; }
+  .bubble ol { margin: 6px 0; padding-inline-start: 1.15em; }
+  .bubble li { margin-bottom: 6px; }
+  .cite {
+    display: inline-flex; align-items: center; justify-content: center; min-width: 15px; height: 15px;
+    padding: 0 3px; border-radius: 4px; background: var(--accent-soft); color: var(--accent-strong);
+    font-family: var(--font-mono); font-size: .6rem; font-weight: 700; vertical-align: middle; margin: 0 1px; cursor: pointer;
+  }
+
+  .msg-foot { display: flex; align-items: center; gap: 10px; font-family: var(--font-mono); font-size: .66rem; color: var(--text-tertiary); flex-wrap: wrap; }
+  .conf-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-family: var(--font-body); font-weight: 600; font-size: .66rem; }
+  .conf-pill.high { background: var(--surface-2); color: var(--text-primary); }
+  .conf-pill .dot2 { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+  .msg-tools { display: flex; gap: 4px; }
+  .msg-tools button { border: none; background: transparent; color: var(--text-tertiary); width: 21px; height: 21px; border-radius: 6px; cursor: pointer; display: grid; place-items: center; }
+  .msg-tools button:hover { background: var(--surface-2); color: var(--text-secondary); }
+  .msg-tools svg { width: 12px; height: 12px; }
+
+  /* Inline sources (collapsible, replaces a persistent evidence rail) */
+  .sources { width: 100%; }
+  .sources summary {
+    cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 6px;
+    font-size: .68rem; color: var(--text-secondary); padding: 4px 10px; border: 1px solid var(--border);
+    border-radius: 999px; background: var(--surface-2);
+  }
+  .sources summary::-webkit-details-marker { display: none; }
+  .sources summary .chev { width: 10px; height: 10px; transition: transform .15s ease; }
+  .sources[open] summary .chev { transform: rotate(90deg); }
+  .sources summary .count { font-family: var(--font-mono); font-weight: 700; color: var(--accent-strong); }
+  .sources-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+
+  .ev-card { border: 1px solid var(--border); border-left: 3px solid var(--text-primary); border-radius: 10px; padding: 10px 11px; background: var(--surface-2); }
+  .ev-card.warn { border-left-color: var(--grey-400); }
+  .ev-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+  .ev-num { font-family: var(--font-mono); font-size: .64rem; font-weight: 700; color: var(--accent-strong); background: var(--accent-soft); border-radius: 5px; padding: 1px 6px; flex: none; }
+  .ev-doc { font-size: .75rem; font-weight: 600; color: var(--text-primary); line-height: 1.4; }
+  .ev-section { font-family: var(--font-mono); font-size: .66rem; color: var(--text-secondary); margin-top: 2px; }
+  .ev-snippet { font-size: .74rem; color: var(--text-secondary); line-height: 1.6; margin: 5px 0 7px; }
+  .ev-score-row { display: flex; align-items: center; gap: 8px; }
+  .ev-score-bar { flex: 1; height: 4px; border-radius: 999px; background: var(--border); overflow: hidden; }
+  .ev-score-bar > span { display: block; height: 100%; background: var(--text-primary); border-radius: inherit; }
+  .ev-card.warn .ev-score-bar > span { background: var(--grey-400); }
+  .ev-score-num { font-family: var(--font-mono); font-size: .66rem; color: var(--text-tertiary); flex: none; }
+
+  /* Suggested follow-ups */
+  .suggest-row { display: flex; gap: 8px; padding: 10px 6% 0; flex-wrap: wrap; flex: none; }
+  .suggest-chip { border: 1px solid var(--border); background: var(--surface); color: var(--text-secondary); border-radius: 999px; padding: 7px 13px; font-size: .76rem; cursor: pointer; white-space: nowrap; }
+  .suggest-chip:hover { border-color: var(--accent); color: var(--accent-strong); }
+
+  /* Composer — one input, shared by both panes when comparing */
+  .composer-wrap { padding: 10px 6% 16px; border-top: 1px solid var(--border); background: var(--bg); flex: none; }
+  .composer { display: flex; align-items: flex-end; gap: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 8px 8px 8px 14px; box-shadow: var(--shadow); }
+  .composer textarea { flex: 1; border: none; background: transparent; outline: none; resize: none; max-height: 120px; font-size: .88rem; color: var(--text-primary); padding: 6px 0; font-family: var(--font-body); }
+  .composer textarea::placeholder { color: var(--text-tertiary); }
+  .icon-btn { border: 1px solid var(--border); background: var(--surface-2); color: var(--text-secondary); width: 34px; height: 34px; border-radius: 9px; cursor: pointer; display: grid; place-items: center; flex: none; }
+  .icon-btn:hover { color: var(--accent-strong); border-color: var(--accent); }
+  .icon-btn svg { width: 15px; height: 15px; }
+  .send-btn { border: none; background: var(--accent); color: var(--accent-contrast); width: 34px; height: 34px; border-radius: 9px; cursor: pointer; display: grid; place-items: center; flex: none; }
+  .send-btn svg { width: 15px; height: 15px; }
+  .composer-hint { text-align: center; font-size: .67rem; color: var(--text-tertiary); margin-top: 8px; }
+
+  /* ---------- Overlay for narrow screens ---------- */
+  .scrim { display: none; position: fixed; inset: 0; background: rgba(20, 24, 33, .4); z-index: 8; }
+  .scrim.show { display: block; }
+
+  /* ---------- Responsive ---------- */
+  @media (max-width: 900px) {
+    .panes { flex-direction: column; }
+    .pane { overflow-y: visible; }
+    .pane + .pane { border-left: none; border-top: 1px solid var(--border); }
+    .pane-headers { flex-direction: column; }
+    .pane-header + .pane-header { border-left: none; border-top: 1px solid var(--border); }
+    .chat-col { overflow-y: auto; }
+  }
+  @media (max-width: 760px) {
+    .layout { grid-template-columns: 1fr; }
+    .sidebar {
+      position: fixed; top: 0; left: 0; bottom: 0; width: 270px; max-width: 84vw;
+      transform: translateX(-100%); transition: transform .22s ease; z-index: 9;
+      box-shadow: 12px 0 32px -12px rgba(0,0,0,.35);
+    }
+    .sidebar.open { transform: translateX(0); }
+    .rail-toggle.sidebar-toggle { display: inline-flex; }
+    .corpus-select { max-width: 130px; }
+    .tier-group { display: none; }
+    .compare-toggle span:last-child { display: none; }
+    .pane, .suggest-row, .composer-wrap, .pane-header { padding-left: 4%; padding-right: 4%; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .sidebar, .compare-toggle .switch, .compare-toggle .knob, .sources summary .chev { transition: none; }
+  }
+</style>
+
+<div class="app">
+  <header class="topbar">
+    <button class="rail-toggle sidebar-toggle" id="sidebarToggle" aria-label="เปิดประวัติการสนทนา">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+    </button>
+
+    <div class="brand">
+      <span class="mark">⚖</span>
+      <span class="name">CBR-Chatbot</span>
+      <span class="tag proto">PROTOTYPE</span>
+      <span class="tag">ท้องถิ่น 100%</span>
+    </div>
+
+    <div class="corpus-select">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5V5a2 2 0 012-2h11l3 3v13.5a1.5 1.5 0 01-1.5 1.5h-13A1.5 1.5 0 014 19.5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
+      <span>คลังเอกสาร: <strong><span class="ellipsis">กฎหมายแรงงาน + คำพิพากษาศาลฎีกา</span></strong></span>
+    </div>
+
+    <div class="tier-group" role="group" aria-label="โหมดการค้นคืนข้อมูล">
+      <button>พื้นฐาน</button>
+      <button>ไฮบริด</button>
+      <button class="active">จัดอันดับใหม่<span class="rec">แนะนำ</span></button>
+    </div>
+
+    <div class="spacer"></div>
+
+    <button class="compare-toggle" id="compareToggle" aria-pressed="true">
+      <span class="switch"><span class="knob"></span></span>
+      <span>เปรียบเทียบ 2 โมเดล</span>
+    </button>
+
+    <div class="status-chip">
+      <span class="dot"></span>
+      Ollama · พร้อมใช้งาน
+    </div>
+  </header>
+
+  <div class="layout">
+    <!-- Region 1: chat list -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-scroll">
+        <button class="new-chat">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+          แชทใหม่
+        </button>
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+          <input type="text" placeholder="ค้นหาบทสนทนา">
+        </div>
+
+        <div class="conv-group-label">วันนี้</div>
+        <div class="conv-item active">
+          <div class="title">ค่าชดเชยเลิกจ้าง 2 ปี · เทียบ 2 โมเดล</div>
+          <div class="meta tnum">10:42 · จัดอันดับใหม่</div>
+        </div>
+        <div class="conv-item">
+          <div class="title">ทดลองงานไม่ครบ 120 วัน มีสิทธิอะไรบ้าง</div>
+          <div class="meta tnum">09:15 · ไฮบริด</div>
+        </div>
+
+        <div class="conv-group-label">เมื่อวาน</div>
+        <div class="conv-item">
+          <div class="title">สัญญาเช่าซื้อผิดนัดชำระ 3 งวดติดต่อกัน</div>
+          <div class="meta tnum">18:03</div>
+        </div>
+        <div class="conv-item">
+          <div class="title">ละเมิด มาตรา 420 อายุความฟ้องกี่ปี</div>
+          <div class="meta tnum">14:27</div>
+        </div>
+
+        <div class="conv-group-label">7 วันก่อน</div>
+        <div class="conv-item">
+          <div class="title">หนังสือมอบอำนาจ แบบฟอร์มที่ใช้ได้จริง</div>
+          <div class="meta tnum">จันทร์</div>
+        </div>
+        <div class="conv-item">
+          <div class="title">ดอกเบี้ยผิดนัดชำระหนี้ อัตราใหม่ 2564</div>
+          <div class="meta tnum">จันทร์</div>
+        </div>
+      </div>
+
+      <div class="sidebar-foot">
+        <div class="privacy-line">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/></svg>
+          ประมวลผลในเครื่องทั้งหมด ไม่มีข้อมูลออกอินเทอร์เน็ต
+        </div>
+        <div class="vram-label"><span>GPU VRAM</span><span>4.1 / 6.0 GB</span></div>
+        <div class="vram-bar"><span></span></div>
+      </div>
+    </aside>
+
+    <!-- Region 2: conversation (splits into 2 model panes when comparing) -->
+    <main class="chat-col">
+      <div class="pane-headers" id="paneHeaders">
+        <div class="pane-header">
+          <div><span class="pname">typhoon2.5-qwen3:4b</span><span class="ptag">พื้นฐาน · ในเครื่อง</span></div>
+          <div class="pstat good tnum">5.8%<span class="pstat-label">แฝงข้อมูลผิด</span></div>
+        </div>
+        <div class="pane-header">
+          <div><span class="pname">qwen2.5:32b-instruct</span><span class="ptag">ใหญ่กว่า · Colab</span></div>
+          <div class="pstat good tnum">3.6%<span class="pstat-label">แฝงข้อมูลผิด</span></div>
+        </div>
+      </div>
+
+      <div class="panes">
+        <!-- Pane A: baseline local model -->
+        <section class="pane" data-pane="a">
+          <div class="msg-row user">
+            <div class="avatar user">คุณ</div>
+            <div class="bubble-col"><div class="bubble">ลูกจ้างทดลองงานมีสิทธิได้รับค่าชดเชยหรือไม่ ถ้าถูกเลิกจ้างก่อนครบ 120 วัน</div></div>
+          </div>
+          <div class="msg-row bot">
+            <div class="avatar bot">A</div>
+            <div class="bubble-col">
+              <div class="bubble"><p>โดยทั่วไปยังไม่เข้าเงื่อนไขได้รับค่าชดเชยตามมาตรา 118<span class="cite">1</span> ซึ่งกำหนดระยะเวลาทำงานขั้นต่ำ 120 วันขึ้นไป แต่นายจ้างยังต้องบอกกล่าวล่วงหน้าตามมาตรา 17<span class="cite">2</span></p></div>
+              <div class="msg-foot"><span class="conf-pill high"><span class="dot2"></span>เชื่อมั่นสูง</span><span class="tnum">1.4s</span></div>
+            </div>
+          </div>
+          <div class="msg-row user">
+            <div class="avatar user">คุณ</div>
+            <div class="bubble-col"><div class="bubble">ถ้านายจ้างเลิกจ้างลูกจ้างที่ทำงานมา 2 ปี โดยไม่บอกกล่าวล่วงหน้า ลูกจ้างจะได้รับเงินอะไรบ้าง</div></div>
+          </div>
+          <div class="msg-row bot">
+            <div class="avatar bot">A</div>
+            <div class="bubble-col">
+              <div class="bubble">
+                <p>ลูกจ้างมีสิทธิได้รับเงิน 2 ส่วน:</p>
+                <ol>
+                  <li><strong>สินจ้างแทนการบอกกล่าวล่วงหน้า</strong> ตามมาตรา 17 วรรคสอง<span class="cite">1</span> เท่ากับค่าจ้าง 1 งวด</li>
+                  <li><strong>ค่าชดเชย</strong> ตามมาตรา 118<span class="cite">2</span> ไม่น้อยกว่าค่าจ้างอัตราสุดท้าย 90 วัน เพราะทำงานครบ 1 ปีแต่ไม่ครบ 3 ปี</li>
+                </ol>
+                <p>หากเลิกจ้างไม่เป็นธรรม อาจฟ้องเรียกค่าเสียหายเพิ่มได้ตามมาตรา 49<span class="cite">3</span></p>
+              </div>
+              <details class="sources">
+                <summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 6l6 6-6 6"/></svg>แหล่งอ้างอิง <span class="count">3</span></summary>
+                <div class="sources-body">
+                  <div class="ev-card">
+                    <div class="ev-card-head"><div><div class="ev-doc">พ.ร.บ. คุ้มครองแรงงาน 2541</div><div class="ev-section">มาตรา 17 วรรคสอง</div></div><span class="ev-num">1</span></div>
+                    <div class="ev-snippet">หากมิได้บอกกล่าวล่วงหน้าตามที่กำหนด นายจ้างต้องจ่ายสินจ้างแทนการบอกกล่าวล่วงหน้า...</div>
+                    <div class="ev-score-row"><div class="ev-score-bar"><span style="width:94%"></span></div><span class="ev-score-num tnum">94%</span></div>
+                  </div>
+                  <div class="ev-card">
+                    <div class="ev-card-head"><div><div class="ev-doc">พ.ร.บ. คุ้มครองแรงงาน 2541</div><div class="ev-section">มาตรา 118</div></div><span class="ev-num">2</span></div>
+                    <div class="ev-snippet">ลูกจ้างซึ่งทำงานติดต่อกันครบหนึ่งปีแต่ไม่ครบสามปี ให้จ่ายไม่น้อยกว่าค่าจ้างอัตราสุดท้ายเก้าสิบวัน...</div>
+                    <div class="ev-score-row"><div class="ev-score-bar"><span style="width:91%"></span></div><span class="ev-score-num tnum">91%</span></div>
+                  </div>
+                  <div class="ev-card warn">
+                    <div class="ev-card-head"><div><div class="ev-doc">พ.ร.บ. จัดตั้งศาลแรงงานฯ 2522</div><div class="ev-section">มาตรา 49</div></div><span class="ev-num">3</span></div>
+                    <div class="ev-snippet">การเลิกจ้างที่ไม่เป็นธรรม ศาลอาจสั่งรับกลับเข้าทำงานหรือจ่ายค่าเสียหายแทน...</div>
+                    <div class="ev-score-row"><div class="ev-score-bar"><span style="width:68%"></span></div><span class="ev-score-num tnum">68%</span></div>
+                  </div>
+                </div>
+              </details>
+              <div class="msg-foot"><span class="conf-pill high"><span class="dot2"></span>เชื่อมั่นสูง</span><span class="tnum">2.1s</span>
+                <span class="msg-tools">
+                  <button aria-label="คัดลอก"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 012-2h10"/></svg></button>
+                  <button aria-label="สร้างคำตอบใหม่"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a9 9 0 10-3.2 6.9M21 4v6h-6"/></svg></button>
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Pane B: bigger comparison model -->
+        <section class="pane" data-pane="b">
+          <div class="msg-row user">
+            <div class="avatar user">คุณ</div>
+            <div class="bubble-col"><div class="bubble">ลูกจ้างทดลองงานมีสิทธิได้รับค่าชดเชยหรือไม่ ถ้าถูกเลิกจ้างก่อนครบ 120 วัน</div></div>
+          </div>
+          <div class="msg-row bot">
+            <div class="avatar bot">B</div>
+            <div class="bubble-col">
+              <div class="bubble"><p>ยังไม่เข้าเงื่อนไขได้ค่าชดเชยตามมาตรา 118<span class="cite">1</span> เพราะต้องทำงานครบ 120 วันขึ้นไป แต่นายจ้างยังต้องบอกกล่าวล่วงหน้าตามมาตรา 17<span class="cite">2</span> เว้นแต่เข้าเหตุยกเว้น เช่น ทุจริตต่อหน้าที่</p></div>
+              <div class="msg-foot"><span class="conf-pill high"><span class="dot2"></span>เชื่อมั่นสูง</span><span class="tnum">5.2s</span></div>
+            </div>
+          </div>
+          <div class="msg-row user">
+            <div class="avatar user">คุณ</div>
+            <div class="bubble-col"><div class="bubble">ถ้านายจ้างเลิกจ้างลูกจ้างที่ทำงานมา 2 ปี โดยไม่บอกกล่าวล่วงหน้า ลูกจ้างจะได้รับเงินอะไรบ้าง</div></div>
+          </div>
+          <div class="msg-row bot">
+            <div class="avatar bot">B</div>
+            <div class="bubble-col">
+              <div class="bubble">
+                <p>ลูกจ้างมีสิทธิได้รับเงิน 2 ส่วนหลัก:</p>
+                <ol>
+                  <li><strong>สินจ้างแทนการบอกกล่าวล่วงหน้า</strong> ตามมาตรา 17 วรรคสอง<span class="cite">1</span> เท่ากับค่าจ้าง 1 งวดการจ่าย</li>
+                  <li><strong>ค่าชดเชย</strong> ตามมาตรา 118<span class="cite">2</span> ไม่น้อยกว่า 90 วัน เพราะอายุงานเกิน 1 ปีแต่ไม่ถึง 3 ปี</li>
+                </ol>
+                <p>หากเลิกจ้างไม่เป็นธรรมตามมาตรา 49<span class="cite">3</span> ศาลแรงงานเคยวางบรรทัดฐานให้จ่ายค่าเสียหายเพิ่มเติม เช่น คำพิพากษาศาลฎีกาที่ 1234/2560<span class="cite">4</span> ซึ่งพิจารณาความสมเหตุสมผลของเหตุเลิกจ้างเป็นรายกรณี</p>
+              </div>
+              <details class="sources" open>
+                <summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 6l6 6-6 6"/></svg>แหล่งอ้างอิง <span class="count">4</span></summary>
+                <div class="sources-body">
+                  <div class="ev-card">
+                    <div class="ev-card-head"><div><div class="ev-doc">พ.ร.บ. คุ้มครองแรงงาน 2541</div><div class="ev-section">มาตรา 17 วรรคสอง</div></div><span class="ev-num">1</span></div>
+                    <div class="ev-snippet">หากมิได้บอกกล่าวล่วงหน้าตามที่กำหนด นายจ้างต้องจ่ายสินจ้างแทนการบอกกล่าวล่วงหน้า...</div>
+                    <div class="ev-score-row"><div class="ev-score-bar"><span style="width:95%"></span></div><span class="ev-score-num tnum">95%</span></div>
+                  </div>
+                  <div class="ev-card">
+                    <div class="ev-card-head"><div><div class="ev-doc">พ.ร.บ. คุ้มครองแรงงาน 2541</div><div class="ev-section">มาตรา 118</div></div><span class="ev-num">2</span></div>
+                    <div class="ev-snippet">ลูกจ้างซึ่งทำงานติดต่อกันครบหนึ่งปีแต่ไม่ครบสามปี ให้จ่ายไม่น้อยกว่าค่าจ้างอัตราสุดท้ายเก้าสิบวัน...</div>
+                    <div class="ev-score-row"><div class="ev-score-bar"><span style="width:92%"></span></div><span class="ev-score-num tnum">92%</span></div>
+                  </div>
+                  <div class="ev-card warn">
+                    <div class="ev-card-head"><div><div class="ev-doc">พ.ร.บ. จัดตั้งศาลแรงงานฯ 2522</div><div class="ev-section">มาตรา 49</div></div><span class="ev-num">3</span></div>
+                    <div class="ev-snippet">การเลิกจ้างที่ไม่เป็นธรรม ศาลอาจสั่งรับกลับเข้าทำงานหรือจ่ายค่าเสียหายแทน...</div>
+                    <div class="ev-score-row"><div class="ev-score-bar"><span style="width:70%"></span></div><span class="ev-score-num tnum">70%</span></div>
+                  </div>
+                  <div class="ev-card warn">
+                    <div class="ev-card-head"><div><div class="ev-doc">คำพิพากษาศาลฎีกาที่ 1234/2560</div><div class="ev-section">บรรทัดฐาน เลิกจ้างไม่เป็นธรรม</div></div><span class="ev-num">4</span></div>
+                    <div class="ev-snippet">ศาลฎีกาวินิจฉัยว่าการเลิกจ้างต้องพิจารณาความสมเหตุสมผลของเหตุผลเป็นรายกรณี...</div>
+                    <div class="ev-score-row"><div class="ev-score-bar"><span style="width:79%"></span></div><span class="ev-score-num tnum">79%</span></div>
+                  </div>
+                </div>
+              </details>
+              <div class="msg-foot"><span class="conf-pill high"><span class="dot2"></span>เชื่อมั่นสูง</span><span class="tnum">6.8s</span>
+                <span class="msg-tools">
+                  <button aria-label="คัดลอก"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 012-2h10"/></svg></button>
+                  <button aria-label="สร้างคำตอบใหม่"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a9 9 0 10-3.2 6.9M21 4v6h-6"/></svg></button>
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="suggest-row">
+        <button class="suggest-chip">อายุความฟ้องคดีแรงงานกี่ปี?</button>
+        <button class="suggest-chip">คำนวณค่าจ้างวันสุดท้ายอย่างไร?</button>
+        <button class="suggest-chip">ถ้าลูกจ้างลาออกเองมีสิทธิต่างกันไหม?</button>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer">
+          <button class="icon-btn" aria-label="แนบเอกสาร">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 11.5l-8.6 8.6a4.5 4.5 0 01-6.4-6.4l8.1-8.1a3 3 0 014.2 4.2l-8.1 8.1a1.5 1.5 0 01-2.1-2.1l7.5-7.5"/></svg>
+          </button>
+          <textarea rows="1" placeholder="พิมพ์คำถามกฎหมาย…">ลูกจ้างลาออกเองจะมีสิทธิต่างจากถูกเลิกจ้างอย่างไร</textarea>
+          <button class="send-btn" aria-label="ส่งข้อความ">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4z"/></svg>
+          </button>
+        </div>
+        <div class="composer-hint" id="composerHint">คำถามนี้จะถูกส่งให้ทั้ง 2 โมเดลพร้อมกันเพื่อเทียบคำตอบ</div>
+      </div>
+    </main>
+  </div>
+
+  <div class="scrim" id="scrim"></div>
+</div>
+
+<script>
+  var sidebar = document.getElementById('sidebar');
+  var scrim = document.getElementById('scrim');
+  document.getElementById('sidebarToggle').addEventListener('click', function () {
+    sidebar.classList.toggle('open');
+    scrim.classList.toggle('show', sidebar.classList.contains('open'));
+  });
+  scrim.addEventListener('click', function () {
+    sidebar.classList.remove('open');
+    scrim.classList.remove('show');
+  });
+
+  var ta = document.querySelector('.composer textarea');
+  ta.addEventListener('input', function () {
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, 120) + 'px';
+  });
+
+  document.querySelectorAll('.tier-group button').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('.tier-group button').forEach(function (b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+    });
+  });
+
+  var compareToggle = document.getElementById('compareToggle');
+  var paneHeaders = document.getElementById('paneHeaders');
+  var paneB = document.querySelector('.pane[data-pane="b"]');
+  var composerHint = document.getElementById('composerHint');
+  compareToggle.addEventListener('click', function () {
+    var active = compareToggle.getAttribute('aria-pressed') !== 'true';
+    compareToggle.setAttribute('aria-pressed', String(active));
+    paneHeaders.hidden = !active;
+    paneB.hidden = !active;
+    composerHint.textContent = active
+      ? 'คำถามนี้จะถูกส่งให้ทั้ง 2 โมเดลพร้อมกันเพื่อเทียบคำตอบ'
+      : 'คำตอบอ้างอิงจากเอกสารในคลังเท่านั้น โปรดตรวจสอบกับที่ปรึกษากฎหมายก่อนใช้จริง';
+  });
+
+  var reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  document.querySelectorAll('.cite').forEach(function (c) {
+    c.addEventListener('click', function () {
+      var col = c.closest('.bubble-col');
+      var details = col && col.querySelector('.sources');
+      if (details) {
+        details.open = true;
+        details.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'nearest' });
+      }
+    });
+  });
+</script>

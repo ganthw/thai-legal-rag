@@ -1,0 +1,1060 @@
+"""
+Minimal local dev server for the CBR-Chatbot webui.
+
+- Serves the static frontend (index.html).
+- Proxies a couple of small JSON endpoints to a local Ollama instance so the
+  browser never has to talk to Ollama directly (sidesteps CORS entirely,
+  since everything is same-origin through this server).
+- /api/generate_naive wires up "Naive RAG": plain dense search over
+  rag_pipeline's chunk index (bge-m3-nitibench, chunking module only), reusing
+  the retriever + prompts already built in the sibling rag_pipeline/ project
+  instead of re-implementing retrieval from scratch.
+- /api/generate_advanced wires up "Advanced RAG"
+  (chunking + hybrid sparse/dense fusion + cross-encoder reranking, top_k=10),
+  reusing rag_pipeline's pipeline.retrieve() so the retrieval logic is identical
+  to what was already evaluated there.
+- /api/generate_modular wires up "Modular RAG": LLM query *decomposition*
+  (not rag_pipeline's query_rewrite paraphrasing module) -- splits the question into
+  sub-issues, runs hybrid+rerank independently per sub-issue, then keeps
+  only the global top-3 highest-reranked passages across all sub-issues for
+  generation. Shares its chunk/sparse/reranker models with Advanced RAG via
+  RetrievalModels so they only load once.
+- The three RAG endpoints accept optional `filters` in the POST body:
+  {"top_k": 1-10, "year_from": int, "year_to": int} -- how many cases go to
+  the LLM (default: each card's own) and a Buddhist-era range of decision
+  years, applied inside retrieval (see rag_pipeline/src/retrieval/year_filter.py).
+- GET /api/case/<docid> returns one judgment's full record (headnote, law,
+  long_text) from judgments_json/ for the case viewer behind the sources list.
+- Accounts (db.py, SQLite at data/app.db): /api/auth/{register,login,logout,me}
+  with an HttpOnly session cookie. Every other /api/* route except
+  /api/models needs a login. Each account has its own comparison history
+  (/api/history) and chats (/api/chats).
+- The chat page (chat.py): POST /api/chats/<id>/messages streams NDJSON
+  events user_message -> route -> retrieval? -> token... -> done, where an
+  LLM router first decides whether the message needs a case search at all.
+
+Run with:
+
+    python server.py
+
+Then open http://127.0.0.1:8000/ in a browser. Requires `ollama serve`
+to be running (or the Ollama desktop app) on the default port 11434.
+"""
+
+import json
+import re
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+import urllib.error
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+OLLAMA_HOST = "http://127.0.0.1:11434"
+PORT = 8000
+
+# Reuse rag_pipeline's retrieval + prompt code (sibling project) instead of
+# duplicating the naive-RAG dense retriever here. config.py lives at the
+# rag_pipeline root; retrieval/ and generation/ packages live under src/.
+RAG_PIPELINE_ROOT = ROOT.parent / "rag_pipeline"
+sys.path.insert(0, str(RAG_PIPELINE_ROOT))
+sys.path.insert(0, str(RAG_PIPELINE_ROOT / "src"))
+
+import chat as chat_mod  # noqa: E402  (needs rag_pipeline/src on sys.path)
+import db  # noqa: E402
+
+SESSION_COOKIE = "rag_session"
+MAX_BODY_BYTES = 20 * 1024 * 1024  # a History import carries whole past runs
+# Served next to index.html (path -> (file, content type)); nothing else on disk is reachable.
+STATIC_FILES = {
+    "/chat.js": ("chat.js", "text/javascript; charset=utf-8"),
+    "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8"),
+}
+HISTORY_ITEM_RE = re.compile(r"/api/history/(\d+)")
+CHAT_RE = re.compile(r"/api/chats/(\d+)")
+CHAT_MESSAGES_RE = re.compile(r"/api/chats/(\d+)/messages")
+
+_store = None
+_store_lock = threading.Lock()
+
+
+def get_store():
+    """The account/history/chat database, opened on first use (tests swap in their own)."""
+    global _store
+    if _store is None:
+        with _store_lock:
+            if _store is None:
+                _store = db.Store()
+    return _store
+
+# think=False + a num_predict cap mirrors rag_pipeline's ollama_client.generate()
+# defaults -- without them typhoon (a Qwen3-based thinking model) sometimes
+# burns a long time on hidden reasoning or, rarely, runs away repeating
+# itself until it exhausts the context window.
+GEN_OPTIONS = {"temperature": 0.2, "num_predict": 768}
+GEN_EXTRA = {"think": False, "keep_alive": "30m"}
+
+
+def ollama_request(path, payload=None, timeout=120):
+    """Call the local Ollama API and return the parsed JSON body."""
+    url = OLLAMA_HOST + path
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json"},
+        method="POST" if payload is not None else "GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def ollama_generate_json(model, prompt, retries=2, timeout=120):
+    """Like rag_pipeline's ollama_client.generate_json: ask for format=json,
+    retry + strip stray code fences on malformed output (models wrap JSON
+    in ```json fences fairly often despite the format constraint)."""
+    last_err = None
+    for _ in range(retries + 1):
+        result = ollama_request(
+            "/api/generate",
+            {"model": model, "prompt": prompt, "stream": False, "format": "json",
+             "options": {"temperature": 0.2, "num_predict": 300}, **GEN_EXTRA},
+            timeout=timeout,
+        )
+        text = result.get("response", "")
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as e:
+            last_err = e
+            stripped = text.strip()
+            for fence in ("```json", "```"):
+                if stripped.startswith(fence):
+                    stripped = stripped[len(fence):]
+            stripped = stripped.strip().rstrip("`").strip()
+            try:
+                return json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+    raise RuntimeError(f"Failed to get valid JSON from {model} after {retries + 1} attempts: {last_err}")
+
+
+def _gen_stats(result, model, response, elapsed):
+    """Shape of a finished generation, shared by the one-shot and streaming paths."""
+    eval_count = result.get("eval_count", 0)
+    eval_duration_ns = result.get("eval_duration", 0)
+    tokens_per_sec = eval_count / (eval_duration_ns / 1e9) if eval_duration_ns else None
+    return {
+        "response": response,
+        "model": model,
+        "elapsed_sec": round(elapsed, 2),
+        "tokens_per_sec": round(tokens_per_sec, 1) if tokens_per_sec else None,
+        "eval_count": eval_count,
+        "prompt_eval_count": result.get("prompt_eval_count", 0),
+    }
+
+
+def ollama_generate(model, prompt, timeout=300):
+    t0 = time.time()
+    result = ollama_request(
+        "/api/generate",
+        {"model": model, "prompt": prompt, "stream": False, "options": GEN_OPTIONS, **GEN_EXTRA},
+        timeout=timeout,
+    )
+    return _gen_stats(result, model, result.get("response", ""), time.time() - t0)
+
+
+def ollama_open_stream(model, prompt, timeout=300):
+    """Start a streaming generation. Connecting happens here (not lazily in
+    iter_ollama_stream) so a down Ollama still surfaces as URLError/HTTPError
+    before the handler has committed to a 200 streaming response."""
+    req = urllib.request.Request(
+        OLLAMA_HOST + "/api/generate",
+        data=json.dumps({"model": model, "prompt": prompt, "stream": True,
+                         "options": GEN_OPTIONS, **GEN_EXTRA}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    return urllib.request.urlopen(req, timeout=timeout), time.time()
+
+
+def iter_ollama_stream(resp, model, t0):
+    """Ollama's NDJSON stream -> ("token", text) ... then ("done", stats).
+    Closing `resp` early (client went away) makes Ollama stop generating."""
+    parts = []
+    for line in resp:
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line.decode("utf-8"))
+        if obj.get("error"):
+            raise RuntimeError(f"Ollama error: {obj['error']}")
+        piece = obj.get("response", "")
+        if piece:
+            parts.append(piece)
+            yield "token", piece
+        if obj.get("done"):
+            yield "done", _gen_stats(obj, model, "".join(parts), time.time() - t0)
+            return
+    raise RuntimeError("Ollama stream ended before generation finished")
+
+
+# Filters from the webui (POST body `filters`). top_k is capped at Advanced
+# RAG's own 10: chunks average ~800 Thai chars, so many more would crowd the
+# small generation models' context window.
+MAX_FILTER_TOP_K = 10
+FILTER_YEAR_MIN, FILTER_YEAR_MAX = 2400, 2700  # sanity bounds, B.E.; the corpus spans 2463-2569
+
+
+def parse_filters(raw):
+    """Validated {"top_k", "year_from", "year_to"} (each int or None), or
+    raise ValueError with a message for the 400 response."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("filters must be an object")
+
+    def as_int(key, lo, hi):
+        v = raw.get(key)
+        if v is None or v == "":
+            return None
+        if isinstance(v, bool) or not isinstance(v, (int, str)):
+            raise ValueError(f"filters.{key} must be an integer")
+        try:
+            v = int(v)
+        except ValueError:
+            raise ValueError(f"filters.{key} must be an integer") from None
+        if not lo <= v <= hi:
+            raise ValueError(f"filters.{key} must be between {lo} and {hi}")
+        return v
+
+    f = {"top_k": as_int("top_k", 1, MAX_FILTER_TOP_K),
+         "year_from": as_int("year_from", FILTER_YEAR_MIN, FILTER_YEAR_MAX),
+         "year_to": as_int("year_to", FILTER_YEAR_MIN, FILTER_YEAR_MAX)}
+    if f["year_from"] is not None and f["year_to"] is not None and f["year_from"] > f["year_to"]:
+        raise ValueError("filters.year_from must not be after filters.year_to")
+    return f
+
+
+def year_range_of(filters):
+    """(from, to) for rag_pipeline's year_range, or None when no year filter is set."""
+    if filters["year_from"] is None and filters["year_to"] is None:
+        return None
+    return (filters["year_from"], filters["year_to"])
+
+
+NO_FILTERS = {"top_k": None, "year_from": None, "year_to": None}
+
+
+def display_sources(passages):
+    """The sources list shown to the user. Deduped by case_number for display
+    only -- the corpus has some duplicate-content docs under distinct docids,
+    which otherwise shows the same case_number more than once. Generation
+    still sees the full, undeduped ranked list, matching rag_pipeline's own
+    methodology. docid opens the case viewer (/api/case/<docid>); text is the
+    chunk that matched, shown there as "why this case was retrieved"."""
+    seen = set()
+    out = []
+    for p in passages:
+        if p["case_number"] in seen:
+            continue
+        seen.add(p["case_number"])
+        out.append({"case_number": p["case_number"], "year": p["year"], "score": round(p["score"], 4),
+                    "docid": p.get("docid"), "text": p.get("text", "")})
+    return out
+
+
+class RetrievalModels:
+    """Shared, lazily-loaded chunk-dense + sparse + reranker models. Naive,
+    Advanced and Modular RAG all search the same chunk index, and the latter
+    two also need the sparse lexical index + the cross-encoder reranker -- loading them once
+    here instead of once per class saves ~1GB+ of duplicate memory and a
+    second ~45-60s load. The chunk index loads on its own first, so the
+    Naive card doesn't wait on sparse/reranker it never uses."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.chunk_dense = None
+        self.sparse = None
+        self.reranker = None
+        self.winner = None
+        self._load_error = None
+
+    def ensure_chunk_dense(self):
+        if self.chunk_dense is not None or self._load_error is not None:
+            return
+        with self._lock:
+            if self.chunk_dense is not None or self._load_error is not None:
+                return
+            try:
+                import config as rag_pipeline_config  # rag_pipeline/config.py
+                from retrieval.chunk_dense import ChunkDenseRetriever
+
+                model_key = rag_pipeline_config.DENSE_MODEL_KEY
+                print(f"[retrieval-models] loading chunk dense retriever '{model_key}'...")
+                t0 = time.time()
+                # embeddings are needed by hybrid fusion's per-doc lookup (Advanced/Modular)
+                self.chunk_dense = ChunkDenseRetriever(model_key, device=rag_pipeline_config.RETRIEVAL_DEVICE,
+                                                       load_embeddings=True)
+                self.winner = model_key
+                print(f"[retrieval-models] chunk index ready in {time.time() - t0:.1f}s")
+            except Exception as e:  # noqa: BLE001 -- surfaced to callers, not swallowed
+                traceback.print_exc()
+                self._load_error = str(e)
+
+    def ensure_loaded(self):
+        self.ensure_chunk_dense()
+        if self.sparse is not None or self._load_error is not None:
+            return
+        with self._lock:
+            if self.sparse is not None or self._load_error is not None:
+                return
+            try:
+                import config as rag_pipeline_config  # rag_pipeline/config.py
+                from retrieval.sparse import SparseRetriever
+                from retrieval.rerank import Reranker
+
+                t0 = time.time()
+                # bge-m3-nitibench's sparse head replaced BM25 (2026-10-08): it reuses
+                # the chunk encoder's backbone, so only the doc matrix is new to load.
+                print("[retrieval-models] loading sparse lexical index...")
+                sparse = SparseRetriever(rag_pipeline_config.DENSE_MODEL_KEY, chunk_dense=self.chunk_dense)
+                print(f"[retrieval-models] loading reranker ({rag_pipeline_config.RERANKER_MODEL})...")
+                self.reranker = Reranker(device=rag_pipeline_config.RETRIEVAL_DEVICE)
+                self.sparse = sparse
+                print(f"[retrieval-models] sparse + reranker ready in {time.time() - t0:.1f}s")
+            except Exception as e:  # noqa: BLE001 -- surfaced to callers, not swallowed
+                traceback.print_exc()
+                self._load_error = str(e)
+
+    def raise_if_failed(self):
+        if self._load_error:
+            raise RuntimeError(f"Retrieval models failed to load: {self._load_error}")
+
+
+retrieval_models = RetrievalModels()
+
+
+class NaiveRag:
+    """Naive RAG: plain dense search over the chunk index (headnote + body
+    chunks), one best chunk per case, no sparse/rerank/rewrite -- the
+    chunking-only path of pipeline.retrieve(). Shares its chunk index with
+    Advanced/Modular RAG via RetrievalModels."""
+
+    def __init__(self):
+        self._format_context_block = None
+        self._prompt_template = None
+
+    DEFAULT_TOP_K = 5
+
+    def retrieve_and_build_prompt(self, question, gen_model, filters=NO_FILTERS):
+        retrieval_models.ensure_chunk_dense()
+        if retrieval_models._load_error:
+            raise RuntimeError(f"Naive RAG retriever failed to load: {retrieval_models._load_error}")
+        from retrieval.chunk_dense import chunk_search_doc_level
+        from generation.prompts import GENERATION_SYSTEM_PROMPT, format_context_block
+
+        passages = chunk_search_doc_level(retrieval_models.chunk_dense, question,
+                                          k=filters["top_k"] or self.DEFAULT_TOP_K, year_range=year_range_of(filters))
+        context_block = format_context_block(passages)
+        prompt = GENERATION_SYSTEM_PROMPT.format(context_block=context_block, question=question)
+        return prompt, passages, {}
+
+
+naive_rag = NaiveRag()
+
+
+class AdvancedRag:
+    """Advanced RAG modules: chunking + hybrid (sparse + dense chunk
+    fusion via RRF) + cross-encoder reranking through pipeline.retrieve(),
+    with top_k=10 instead of the default 5. A rerank pass itself runs ~30-50s on CPU since
+    bge-reranker-v2-m3 scores every pooled candidate per query."""
+
+    def __init__(self):
+        self._cfg = None
+        self._ctx = None
+        self._format_context_block = None
+        self._prompt_template = None
+
+    def _ensure_pipeline(self):
+        retrieval_models.ensure_loaded()
+        retrieval_models.raise_if_failed()
+        if self._cfg is not None:
+            return
+        from rag_modules import ModuleConfig
+        from pipeline import RetrievalContext
+        from generation.prompts import GENERATION_SYSTEM_PROMPT, format_context_block
+        self._cfg = ModuleConfig(name="advanced_rag", chunking=True, hybrid=True, lexical="sparse",
+                                  rerank=True, top_k=10)
+        self._ctx = RetrievalContext(sparse=retrieval_models.sparse, chunk_dense=retrieval_models.chunk_dense,
+                                      reranker=retrieval_models.reranker)
+        self._format_context_block = format_context_block
+        self._prompt_template = GENERATION_SYSTEM_PROMPT
+
+    def retrieve_and_build_prompt(self, question, gen_model, filters=NO_FILTERS):
+        self._ensure_pipeline()
+        from dataclasses import replace
+        from pipeline import retrieve, generate_passages
+        cfg = replace(self._cfg, top_k=filters["top_k"]) if filters["top_k"] else self._cfg
+        candidates = retrieve(question, cfg, self._ctx, year_range=year_range_of(filters))
+        passages = generate_passages(candidates, cfg)
+        context_block = self._format_context_block(passages)
+        prompt = self._prompt_template.format(context_block=context_block, question=question)
+        return prompt, passages, {}
+
+
+advanced_rag = AdvancedRag()
+
+
+DECOMPOSE_PROMPT = """คุณเป็นผู้เชี่ยวชาญด้านการค้นคว้าคำพิพากษาศาลฎีกาไทย
+อ่านคำถามนี้แล้วแยกออกเป็นประเด็นย่อยที่ต้องค้นหาทีละประเด็น (อย่างน้อย 1 ไม่เกิน 4 ประเด็น)
+เพื่อให้แต่ละประเด็นค้นคืนเอกสารได้ตรงประเด็นมากกว่าการค้นด้วยคำถามเดิมทั้งก้อนเดียว
+ห้ามเติมข้อเท็จจริงใหม่ที่ไม่มีในคำถามเดิม ถ้าคำถามมีประเด็นเดียวอยู่แล้วให้ตอบประเด็นเดียวพอ
+
+คำถามเดิม: {question}
+
+ตอบเป็น JSON เท่านั้นในรูปแบบ:
+{{"sub_queries": ["...", "...", ...]}}"""
+
+MAX_SUB_QUERIES = 4
+# Half of Advanced RAG's pool (40) -- a rerank pass runs once per sub-query
+# here (up to MAX_SUB_QUERIES times), so a lighter pool per sub-query keeps
+# total worst-case latency from multiplying too far past Advanced RAG's own.
+MODULAR_RERANK_POOL = 20
+MODULAR_FINAL_K = 3  # "รวมกันเฉพาะอันที่ได้คะแนนสูงๆ 3 อันดับแรก" -- global top-3 across all sub-issues
+
+
+class ModularRag:
+    """'Modular RAG' card: LLM *decomposes* the question into sub-issues
+    (distinct facets to search for, not the query_rewrite paraphrasing module),
+    each sub-issue runs through the same hybrid+rerank retrieval as
+    AdvancedRag independently, then only the global top-3 highest-reranked
+    passages across every sub-issue are kept for generation -- per spec."""
+
+    def __init__(self):
+        self._cfg = None
+        self._ctx = None
+        self._format_context_block = None
+        self._prompt_template = None
+
+    def _ensure_pipeline(self):
+        retrieval_models.ensure_loaded()
+        retrieval_models.raise_if_failed()
+        if self._cfg is not None:
+            return
+        from rag_modules import ModuleConfig
+        from pipeline import RetrievalContext
+        from generation.prompts import GENERATION_SYSTEM_PROMPT, format_context_block
+        self._cfg = ModuleConfig(name="modular_rag", chunking=True, hybrid=True, lexical="sparse", rerank=True,
+                                  rerank_pool_size=MODULAR_RERANK_POOL, top_k=MODULAR_FINAL_K)
+        self._ctx = RetrievalContext(sparse=retrieval_models.sparse, chunk_dense=retrieval_models.chunk_dense,
+                                      reranker=retrieval_models.reranker)
+        self._format_context_block = format_context_block
+        self._prompt_template = GENERATION_SYSTEM_PROMPT
+
+    def _decompose(self, question, gen_model):
+        try:
+            result = ollama_generate_json(gen_model, DECOMPOSE_PROMPT.format(question=question))
+            sub_queries = [q for q in result.get("sub_queries", []) if q and q.strip()]
+            return sub_queries[:MAX_SUB_QUERIES] or [question]
+        except Exception as e:  # noqa: BLE001 -- fall back rather than fail the whole request
+            print(f"[modular-rag] decompose failed, falling back to original question: {e}")
+            return [question]
+
+    def retrieve_and_build_prompt(self, question, gen_model, filters=NO_FILTERS):
+        self._ensure_pipeline()
+        from retrieval.hybrid_fusion import hybrid_retrieve
+        from retrieval.rerank import rerank_candidates
+
+        sub_queries = self._decompose(question, gen_model)
+
+        pooled = {}
+        for sq in sub_queries:
+            candidates = hybrid_retrieve(sq, self._ctx, pool_size=self._cfg.rerank_pool_size,
+                                         lexical=self._cfg.lexical, year_range=year_range_of(filters))
+            candidates = rerank_candidates(sq, candidates, self._ctx.reranker)
+            for c in candidates:
+                if c["docid"] not in pooled or c["score"] > pooled[c["docid"]]["score"]:
+                    pooled[c["docid"]] = c
+
+        passages = sorted(pooled.values(), key=lambda c: -c["score"])[:filters["top_k"] or MODULAR_FINAL_K]
+        context_block = self._format_context_block(passages)
+        prompt = self._prompt_template.format(context_block=context_block, question=question)
+        return prompt, passages, {"sub_queries": sub_queries}
+
+
+modular_rag = ModularRag()
+
+
+class CaseStore:
+    """docid -> full judgments_json record, for the case viewer on the sources
+    list. Reuses rag_pipeline's docid_index (built from index.csv, ~4MB) --
+    loaded lazily on the first lookup and kept in memory; the record itself is
+    read from its own JSON file per request."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._index = None
+
+    def get(self, docid):
+        from common.io_utils import build_docid_index, load_full_judgment
+        if self._index is None:
+            with self._lock:
+                if self._index is None:
+                    self._index = build_docid_index()
+        record = load_full_judgment(docid, self._index)
+        if record is None:
+            return None
+        sections = record.get("sections") or {}
+        return {
+            "docid": str(record.get("docid", docid)),
+            "case_number": record.get("case_number", ""),
+            "year": record.get("year"),
+            "title": sections.get("title", ""),
+            "law": sections.get("law", ""),
+            "short_text": sections.get("short_text", ""),
+            "long_text": sections.get("long_text", ""),
+            "judge": sections.get("judge", ""),
+            "source": sections.get("source", ""),
+        }
+
+
+case_store = CaseStore()
+
+
+class Handler(BaseHTTPRequestHandler):
+    # Quiet the default per-request stderr logging noise a bit.
+    def log_message(self, fmt, *args):
+        print("[server]", self.address_string(), fmt % args)
+
+    def _send_json(self, obj, status=200, headers=None):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_file(self, rel_path, content_type):
+        fp = ROOT / rel_path
+        if not fp.exists():
+            self.send_error(404, "Not found")
+            return
+        body = fp.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self):
+        """Parsed JSON body. Raises json.JSONDecodeError (callers answer 400),
+        or ValueError("too large") past MAX_BODY_BYTES."""
+        length = int(self.headers.get("Content-Length", 0))
+        if length > MAX_BODY_BYTES:
+            raise ValueError("request body too large")
+        return json.loads(self.rfile.read(length) or b"{}")
+
+    def _read_object_body(self):
+        """JSON object body, or None after a 400/413 was sent."""
+        try:
+            body = self._read_json_body()
+        except json.JSONDecodeError:
+            self._send_json({"error": "Invalid JSON body"}, status=400)
+            return None
+        except ValueError as e:
+            self._send_json({"error": str(e)}, status=413)
+            return None
+        if not isinstance(body, dict):
+            self._send_json({"error": "JSON body must be an object"}, status=400)
+            return None
+        return body
+
+    # ---- sessions ----
+    def _session_token(self):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except Exception:  # noqa: BLE001 -- a malformed Cookie header just means "not logged in"
+            return None
+        morsel = cookie.get(SESSION_COOKIE)
+        return morsel.value if morsel else None
+
+    def _current_user(self):
+        return get_store().user_for_session(self._session_token())
+
+    def _require_user(self):
+        """The logged-in user, or None after a 401 was sent."""
+        user = self._current_user()
+        if user is None:
+            self._send_json({"error": "กรุณาเข้าสู่ระบบ", "login_required": True}, status=401)
+        return user
+
+    @staticmethod
+    def _session_cookie(token, max_age):
+        return {"Set-Cookie": f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"}
+
+    # ---- GET ----
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):
+            self._send_file("index.html", "text/html; charset=utf-8")
+        elif path in STATIC_FILES:
+            self._send_file(*STATIC_FILES[path])
+        elif path == "/api/models":
+            # Public: the status lights poll it before anyone has logged in.
+            try:
+                tags = ollama_request("/api/tags")
+                models = [
+                    {"name": m["name"], "size": m.get("size", 0)}
+                    for m in tags.get("models", [])
+                    if "embed" not in m["name"].lower()
+                ]
+                self._send_json({"models": models})
+            except (urllib.error.URLError, ConnectionRefusedError) as e:
+                self._send_json(
+                    {"error": f"Cannot reach Ollama at {OLLAMA_HOST}: {e}"},
+                    status=502,
+                )
+        elif path == "/api/auth/me":
+            user = self._require_user()
+            if user:
+                self._send_json({"user": user})
+        elif not path.startswith("/api/"):
+            self.send_error(404, "Not found")
+        else:
+            user = self._require_user()
+            if user is None:
+                return
+            m = CHAT_RE.fullmatch(path)
+            if path == "/api/ps":
+                try:
+                    self._send_json(ollama_request("/api/ps"))
+                except (urllib.error.URLError, ConnectionRefusedError) as e:
+                    self._send_json({"error": str(e)}, status=502)
+            elif path.startswith("/api/case/"):
+                self._handle_case(path[len("/api/case/"):])
+            elif path == "/api/history":
+                self._send_json({"runs": get_store().list_compare_runs(user["id"])})
+            elif path == "/api/chats":
+                self._send_json({"chats": get_store().list_chats(user["id"])})
+            elif m:
+                chat = get_store().get_chat(user["id"], int(m.group(1)))
+                if chat is None:
+                    self._send_json({"error": "chat not found"}, status=404)
+                else:
+                    self._send_json({"chat": chat})
+            else:
+                self.send_error(404, "Not found")
+
+    def _handle_case(self, docid):
+        # docids are numeric; anything else never reaches the filesystem lookup
+        if not docid.isdigit():
+            self._send_json({"error": "invalid docid"}, status=400)
+            return
+        try:
+            case = case_store.get(docid)
+        except Exception as e:  # noqa: BLE001 -- e.g. judgments_json/ file missing
+            traceback.print_exc()
+            self._send_json({"error": f"Failed to load case {docid}: {e}"}, status=500)
+            return
+        if case is None:
+            self._send_json({"error": f"case {docid} not found"}, status=404)
+            return
+        self._send_json(case)
+
+    # ---- POST ----
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path in ("/api/auth/register", "/api/auth/login"):
+            self._handle_auth(register=path.endswith("register"))
+            return
+        if path == "/api/auth/logout":
+            token = self._session_token()
+            if token:
+                get_store().delete_session(token)
+            self._send_json({"ok": True}, headers=self._session_cookie("", 0))
+            return
+        if not path.startswith("/api/"):
+            self.send_error(404, "Not found")
+            return
+        user = self._require_user()
+        if user is None:
+            return
+        m = CHAT_MESSAGES_RE.fullmatch(path)
+        if path == "/api/generate":
+            self._handle_generate_nonrag()
+        elif path == "/api/generate_naive":
+            self._handle_generate_rag(naive_rag, "Naive RAG")
+        elif path == "/api/generate_advanced":
+            self._handle_generate_rag(advanced_rag, "Advanced RAG")
+        elif path == "/api/generate_modular":
+            self._handle_generate_rag(modular_rag, "Modular RAG")
+        elif path == "/api/history":
+            self._handle_history_add(user)
+        elif path == "/api/history/import":
+            self._handle_history_import(user)
+        elif path == "/api/chats":
+            self._handle_chat_create(user)
+        elif m:
+            self._handle_chat_message(user, int(m.group(1)))
+        else:
+            self.send_error(404, "Not found")
+
+    # ---- PATCH / DELETE ----
+    def do_PATCH(self):
+        path = self.path.split("?", 1)[0]
+        m = CHAT_RE.fullmatch(path)
+        if not m:
+            self.send_error(404, "Not found")
+            return
+        user = self._require_user()
+        if user is None:
+            return
+        body = self._read_object_body()
+        if body is None:
+            return
+        title = body.get("title")
+        if title is not None and (not isinstance(title, str) or not title.strip()):
+            self._send_json({"error": "title must be a non-empty string"}, status=400)
+            return
+        settings = body.get("settings")
+        if settings is not None and not isinstance(settings, dict):
+            self._send_json({"error": "settings must be an object"}, status=400)
+            return
+        if not get_store().update_chat(user["id"], int(m.group(1)), title=title.strip() if title else None,
+                                       settings=settings):
+            self._send_json({"error": "chat not found"}, status=404)
+            return
+        self._send_json({"ok": True})
+
+    def do_DELETE(self):
+        path = self.path.split("?", 1)[0]
+        hm, cm = HISTORY_ITEM_RE.fullmatch(path), CHAT_RE.fullmatch(path)
+        if path != "/api/history" and not hm and not cm:
+            self.send_error(404, "Not found")
+            return
+        user = self._require_user()
+        if user is None:
+            return
+        store = get_store()
+        if path == "/api/history":
+            store.clear_compare_runs(user["id"])
+            ok = True
+        elif hm:
+            ok = store.delete_compare_run(user["id"], int(hm.group(1)))
+        else:
+            ok = store.delete_chat(user["id"], int(cm.group(1)))
+        if ok:
+            self._send_json({"ok": True})
+        else:
+            self._send_json({"error": "not found"}, status=404)
+
+    # ---- accounts ----
+    def _handle_auth(self, register):
+        body = self._read_object_body()
+        if body is None:
+            return
+        store = get_store()
+        if register:
+            try:
+                user = store.create_user(body.get("username"), body.get("password"))
+            except ValueError as e:
+                self._send_json({"error": str(e)}, status=400)
+                return
+        else:
+            user = store.verify_user(body.get("username"), body.get("password"))
+            if user is None:
+                self._send_json({"error": "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"}, status=401)
+                return
+        token = store.create_session(user["id"])
+        self._send_json({"user": user}, headers=self._session_cookie(token, db.SESSION_TTL_SEC))
+
+    # ---- comparison history ----
+    @staticmethod
+    def _parse_run(raw):
+        """A comparison run from the webui, or ValueError. `ts` is optional
+        (seconds); imported runs keep their original time."""
+        if not isinstance(raw, dict):
+            raise ValueError("run must be an object")
+        model, prompt, results = raw.get("model"), raw.get("prompt"), raw.get("results")
+        if not isinstance(model, str) or not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("run needs model and prompt")
+        if not isinstance(results, dict):
+            raise ValueError("run.results must be an object")
+        filters = raw.get("filters")
+        if filters is not None and not isinstance(filters, dict):
+            raise ValueError("run.filters must be an object")
+        ts = raw.get("ts")
+        if ts is not None and (isinstance(ts, bool) or not isinstance(ts, (int, float))):
+            raise ValueError("run.ts must be a number")
+        return {"model": model, "prompt": prompt, "results": results, "filters": filters}, ts
+
+    def _handle_history_add(self, user):
+        body = self._read_object_body()
+        if body is None:
+            return
+        try:
+            run, ts = self._parse_run(body)
+        except ValueError as e:
+            self._send_json({"error": str(e)}, status=400)
+            return
+        self._send_json({"id": get_store().add_compare_run(user["id"], run, ts=ts)})
+
+    def _handle_history_import(self, user):
+        """Moves runs saved in the browser (before accounts existed) into this
+        account. All-or-nothing: one bad entry rejects the batch."""
+        body = self._read_object_body()
+        if body is None:
+            return
+        raw_runs = body.get("runs")
+        if not isinstance(raw_runs, list):
+            self._send_json({"error": "runs must be a list"}, status=400)
+            return
+        try:
+            parsed = [self._parse_run(r) for r in raw_runs]
+        except ValueError as e:
+            self._send_json({"error": str(e)}, status=400)
+            return
+        store = get_store()
+        for run, ts in parsed:
+            store.add_compare_run(user["id"], run, ts=ts)
+        self._send_json({"imported": len(parsed)})
+
+    # ---- chats ----
+    def _handle_chat_create(self, user):
+        body = self._read_object_body()
+        if body is None:
+            return
+        settings = body.get("settings")
+        if settings is not None and not isinstance(settings, dict):
+            self._send_json({"error": "settings must be an object"}, status=400)
+            return
+        self._send_json({"chat": get_store().create_chat(user["id"], chat_mod.NEW_CHAT_TITLE, settings)})
+
+    def _handle_chat_message(self, user, chat_id):
+        store = get_store()
+        chat = store.get_chat(user["id"], chat_id)
+        if chat is None:
+            self._send_json({"error": "chat not found"}, status=404)
+            return
+        body = self._read_object_body()
+        if body is None:
+            return
+        content = body.get("content").strip() if isinstance(body.get("content"), str) else ""
+        model = body.get("model").strip() if isinstance(body.get("model"), str) else ""
+        if not content or not model:
+            self._send_json({"error": "model and content are required"}, status=400)
+            return
+        try:
+            filters = parse_filters(body.get("filters"))
+            modules = chat_mod.parse_modules(body.get("modules"))
+        except ValueError as e:
+            self._send_json({"error": str(e)}, status=400)
+            return
+
+        history = chat["messages"]
+        title = None
+        if not history and chat["title"] == chat_mod.NEW_CHAT_TITLE:
+            title = chat_mod.title_from(content)
+        store.update_chat(user["id"], chat_id, title=title,
+                          settings={"model": model, "modules": modules, "filters": filters})
+        user_msg = store.add_message(chat_id, "user", content)
+        self._stream_chat_reply(chat_id, content, model, modules, filters, history, user_msg, title)
+
+    def _stream_chat_reply(self, chat_id, content, model, modules, filters, history, user_msg, title):
+        """NDJSON: user_message, route, retrieval (when it searched), token...,
+        then done with the saved assistant message -- or error. Whatever
+        happens, the (possibly partial) reply is saved so the chat stays whole."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+
+        meta = {"model": model, "modules": modules, "filters": filters}
+        parts = []
+        disconnected = False
+        t0 = time.time()
+        try:
+            self._send_event({"type": "user_message", "message": user_msg, "title": title})
+
+            decision = chat_mod.route(content, history, model, ollama_generate_json, enabled=modules["router"])
+            meta["route"] = decision
+            meta["route_elapsed_sec"] = round(time.time() - t0, 2)
+            self._send_event({"type": "route", **decision, "elapsed_sec": meta["route_elapsed_sec"]})
+
+            if decision["need_retrieval"]:
+                t1 = time.time()
+                queries = [decision["query"]]
+                if modules["decompose"]:
+                    queries = modular_rag._decompose(decision["query"], model)
+                    meta["sub_queries"] = queries
+                found = chat_mod.retrieve(queries, modules, filters["top_k"] or chat_mod.DEFAULT_TOP_K,
+                                          year_range_of(filters), retrieval_models)
+                passages = [chat_mod.passage_record(p) for p in found]
+                meta["passages"] = passages
+                meta["retrieved"] = display_sources(passages)
+                meta["retrieval_elapsed_sec"] = round(time.time() - t1, 2)
+                self._send_event({"type": "retrieval", "retrieved": meta["retrieved"],
+                                  "sub_queries": meta.get("sub_queries"),
+                                  "retrieval_elapsed_sec": meta["retrieval_elapsed_sec"]})
+                prompt = chat_mod.build_prompt(content, history, passages, searched=True)
+            else:
+                passages = chat_mod.latest_passages(history)
+                if passages:
+                    meta["reused_sources"] = display_sources(passages)
+                prompt = chat_mod.build_prompt(content, history, passages, searched=False)
+
+            resp, t_gen = ollama_open_stream(model, prompt)
+            with resp:
+                for kind, payload in iter_ollama_stream(resp, model, t_gen):
+                    if kind == "token":
+                        parts.append(payload)
+                        self._send_event({"type": "token", "text": payload})
+                    else:
+                        meta.update({k: payload[k] for k in ("elapsed_sec", "tokens_per_sec", "eval_count")})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            print("[server] chat client disconnected; reply saved as stopped")
+            meta["stopped"] = True
+            meta["error"] = "หยุดการสร้างคำตอบแล้ว"
+            disconnected = True
+        except urllib.error.HTTPError as e:
+            meta["error"] = f"Ollama returned {e.code}: {e.read().decode('utf-8', 'ignore')}"
+        except (urllib.error.URLError, ConnectionRefusedError) as e:
+            meta["error"] = f"Cannot reach Ollama at {OLLAMA_HOST} -- is `ollama serve` running? ({e})"
+        except Exception as e:  # noqa: BLE001 -- headers are already sent, report in-band
+            traceback.print_exc()
+            meta["error"] = str(e)
+
+        meta["total_elapsed_sec"] = round(time.time() - t0, 2)
+        saved = get_store().add_message(chat_id, "assistant", "".join(parts), meta)
+        if disconnected:
+            return
+        try:
+            if meta.get("error"):
+                self._send_event({"type": "error", "error": meta["error"], "message": saved})
+            else:
+                self._send_event({"type": "done", "message": saved})
+        except OSError:
+            pass
+
+    def _read_generate_body(self):
+        """(model, prompt, stream, filters) from the POST body, or None after a 400 was sent."""
+        body = self._read_object_body()
+        if body is None:
+            return None
+        model = body.get("model").strip() if isinstance(body.get("model"), str) else ""
+        prompt = body.get("prompt").strip() if isinstance(body.get("prompt"), str) else ""
+        if not model or not prompt:
+            self._send_json({"error": "model and prompt are required"}, status=400)
+            return None
+        try:
+            filters = parse_filters(body.get("filters"))
+        except ValueError as e:
+            self._send_json({"error": str(e)}, status=400)
+            return None
+        return model, prompt, bool(body.get("stream")), filters
+
+    def _handle_generate_nonrag(self):
+        parsed = self._read_generate_body()
+        if parsed is None:
+            return
+        model, prompt, stream, _filters = parsed  # filters only steer retrieval
+        self._generate(model, prompt, stream, {})
+
+    def _handle_generate_rag(self, rag, label):
+        parsed = self._read_generate_body()
+        if parsed is None:
+            return
+        model, question, stream, filters = parsed
+
+        try:
+            t0 = time.time()
+            prompt, passages, extra = rag.retrieve_and_build_prompt(question, model, filters)
+            retrieval_elapsed = time.time() - t0
+        except Exception as e:  # noqa: BLE001
+            self._send_json({"error": str(e)}, status=502)
+            return
+
+        meta = {"retrieval_elapsed_sec": round(retrieval_elapsed, 2), "retrieved": display_sources(passages), "label": label,
+                "filters": filters}
+        meta.update(extra)
+        self._generate(model, prompt, stream, meta)
+
+    def _generate(self, model, prompt, stream, meta):
+        """Generate and respond: one JSON object, or (stream=True) NDJSON
+        events -- meta, token..., done -- where `done` has the same shape as
+        the one-shot response. Failing to reach Ollama is still a plain 502
+        JSON error in both modes, since it happens before streaming starts."""
+        try:
+            if stream:
+                resp, t0 = ollama_open_stream(model, prompt)
+            else:
+                gen = ollama_generate(model, prompt)
+        except urllib.error.HTTPError as e:
+            self._send_json(
+                {"error": f"Ollama returned {e.code}: {e.read().decode('utf-8', 'ignore')}"},
+                status=502,
+            )
+            return
+        except (urllib.error.URLError, ConnectionRefusedError) as e:
+            self._send_json(
+                {"error": f"Cannot reach Ollama at {OLLAMA_HOST} -- is `ollama serve` running? ({e})"},
+                status=502,
+            )
+            return
+
+        if not stream:
+            gen.update(meta)
+            self._send_json(gen)
+            return
+        self._stream_generation(resp, model, t0, meta)
+
+    def _send_event(self, obj):
+        self.wfile.write(json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n")
+        self.wfile.flush()
+
+    def _stream_generation(self, resp, model, t0, meta):
+        # HTTP/1.0 response with no Content-Length: the body ends when the
+        # connection closes, so no chunked encoding is needed.
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        try:
+            with resp:
+                self._send_event({"type": "meta", **meta})
+                for kind, payload in iter_ollama_stream(resp, model, t0):
+                    if kind == "token":
+                        self._send_event({"type": "token", "text": payload})
+                    else:
+                        payload.update(meta)
+                        self._send_event({"type": "done", **payload})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # Browser hit Stop / closed the tab; leaving `with resp` closed the
+            # Ollama connection, which cancels the generation there too.
+            print("[server] client disconnected mid-stream; generation cancelled")
+        except Exception as e:  # noqa: BLE001 -- headers are already sent, report in-band
+            traceback.print_exc()
+            try:
+                self._send_event({"type": "error", "error": str(e)})
+            except OSError:
+                pass
+
+
+def main():
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    print(f"Serving {ROOT / 'index.html'} at http://127.0.0.1:{PORT}/")
+    print(f"Proxying Ollama at {OLLAMA_HOST} (make sure `ollama serve` is running)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

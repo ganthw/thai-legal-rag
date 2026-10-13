@@ -1,0 +1,35 @@
+# Only the three code projects (+ project docs) are tracked; everything else
+# at the top level (judgments_json/, rag_production_bundle/, .claude/) stays out.
+/*
+!/.gitignore
+!/CLAUDE.md
+!/embedding_index/
+!/rag_pipeline/
+!/rag_webapp/
+
+# Large generated data -- rebuildable with the build scripts (see READMEs)
+/embedding_index/data/
+/rag_pipeline/data/
+/rag_pipeline/embeddings/
+
+# Real user accounts and chats -- never commit
+/rag_webapp/data/
+
+# Old experiment records (kept on disk only, not part of the current system)
+/rag_pipeline/results/
+/rag_pipeline/PROGRESS_NOTES.md
+/rag_pipeline/src/eval/
+/embedding_index/evaluation_results.json
+/embedding_index/qualitative_example_*.txt
+
+# Python / tooling junk
+__pycache__/
+*.py[cod]
+*.log
+.venv/
+venv/
+.pytest_cache/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

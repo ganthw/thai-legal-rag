@@ -1,0 +1,4 @@
+# rag_pipeline reuses embedding_index's environment (numpy, sentence-transformers,
+# faiss-cpu, tqdm, pythainlp, torch, transformers, scipy) plus these additions:
+python-crfsuite   # needed for pythainlp sent_tokenize(engine="crfcut")
+requests          # Ollama HTTP API client (no ollama pip package needed)

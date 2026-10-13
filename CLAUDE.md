@@ -1,0 +1,186 @@
+# CLAUDE.md — ภาพรวมโปรเจกต์นี้
+
+โฟลเดอร์นี้ไม่ใช่โปรเจกต์เดียว แต่เป็น **dataset ดิบ 1 ชุด + โปรเจกต์ที่ต่อยอดกันเป็นชั้น ๆ 3 โปรเจกต์**
+ทั้งหมดหมุนรอบข้อมูลเดียวกัน: **คำพิพากษาศาลฎีกาไทย (Thai Supreme Court / "ฎีกา")**
+
+```
+judgments_json/                    (dataset ดิบ, 113,842 คดี — ชุดใหม่ ต.ค. 2026)
+        │
+        ▼
+embedding_index/                    (เดิม embedding_project/) corpus.jsonl
+        │                           + models_config.py (เดิมเป็นโปรเจกต์เทียบ embedding 5 แบบ)
+        ▼  (reuse แบบ read-only ผ่าน ../embedding_index)
+rag_pipeline/                       โปรเจกต์ 2: RAG pipeline กลาง (ModuleConfig:
+        │                           chunking → hybrid sparse+dense → rerank → query-rewrite)
+        │                           (เดิมชื่อ rag_eval/, เปลี่ยนชื่อ 2026-10-05)
+        └──▶ rag_webapp/            (เดิม rag_chatbot_webui/) เว็บแดชบอร์ดเทียบ RAG
+                                    4 แบบสด ๆ ผ่าน Ollama (reuse retrieval code
+                                    ของ rag_pipeline)
+
+rag_production_bundle/              สำเนาสำหรับ deploy: embedding_index/ + rag_pipeline/
+                                    + rag_webapp/ (เฉพาะที่ server ใช้) + hf_cache/
+                                    + judgments_json/ รายคดี (หน้าดูคดีเต็ม) — sync ล่าสุด 2026-10-13
+```
+
+**เปลี่ยนชื่อโฟลเดอร์ 2026-10-07**: `embedding_project/` → `embedding_index/`,
+`rag_chatbot_webui/` → `rag_webapp/` (ทั้งระดับบนและใน bundle; ตัวแปรใน config เป็น
+`EMBEDDING_INDEX_DIR`/`EMBEDDING_INDEX_SRC`) — ไฟล์ใน `results/` ที่เป็นบันทึกเก่ายังเรียกชื่อเดิมอยู่
+
+ลำดับเวลาโดยประมาณ: `embedding_project` (ปลาย ก.ค. 2026) → `rag_eval` (ต้น–กลาง ส.ค.) →
+Colab bigger-model (8–11 ส.ค.) → `rag_chatbot_webui` (17–20 ส.ค.) → re-chunk ตามโครงสร้างคำพิพากษา + จัดระเบียบ (ต.ค. 2026).
+
+**ทำความสะอาดแล้วเมื่อ 2026-09-09**: ลบ `legal_datasets/` ทิ้ง (เป็น dataset ที่โหลดมาเช็คว่า
+join กับ `judgments_json/` ได้ไหม แล้วพบว่าไม่ได้ใช้จริง — มีคอมเมนต์ยืนยันใน
+`rag_pipeline/src/eval/build_eval_set.py`) และลบไฟล์ขยะ `__pycache__/`, `*.pyc`,
+log ค้าง (`judge4_run.log`, `judge5_run.log`, `tier4_run.log`, `tier5_run.log`,
+`server.err.log`, `server.out.log`) ทั่วโปรเจกต์ — ไฟล์เหล่านี้ regenerate ได้เองเวลารันใหม่
+ไม่ต้องเสียดาย
+
+---
+
+## `judgments_json/` — dataset ดิบ (จำเป็น, ห้ามลบ)
+
+**นี่คือฐานข้อมูลหลักที่ทุกโปรเจกต์พึ่งพา** — ห้ามแก้ไข/ลบเด็ดขาด
+
+- **เปลี่ยนเป็นชุดใหม่เมื่อ 2026-10**: 113,842 records, layout `<ปี>/<เลขคดี>-<ปี>[-<docid>].json`
+  + `index.csv` (docid,year,case_number,file — ใช้ map docid→ไฟล์เสมอ เพราะเลขคดีซ้ำกันได้)
+  + `judgments.jsonl` (ทุก record ในไฟล์เดียว) — `judgments_txt/` ถูกลบไปแล้ว
+  (ผู้ใช้เคยวางเข้ามาในชื่อ `judgement_json/` แล้วเปลี่ยนกลับเป็นชื่อเดิมเมื่อ 2026-10-05)
+- แต่ละ record มี field: `docid`, `year`, `case_number`, `sections.law` (มาตราที่อ้าง),
+  `sections.short_text` (สาระบัญญัติ/headnote), `sections.long_text` (เนื้อคำพิพากษาเต็ม), ฯลฯ
+- คดีตั้งแต่ปี พ.ศ. ~2464–2569; มี 1,165 ไฟล์ที่เป็น placeholder เปล่า (ปี 0) — ถูก drop ออกตอนสร้าง corpus
+- encoding เป็น UTF-8 ทุกไฟล์จริง ๆ — ถ้าเห็นภาษาไทยเพี้ยนตอนดูใน terminal บน Windows
+  (cp874) ให้เข้าใจว่าเป็นปัญหา console codepage ไม่ใช่ตัวไฟล์ (ดูรายละเอียดใน
+  `embedding_index/README.md` หัวข้อ "Encoding gotcha")
+
+## `embedding_index/` (เดิม `embedding_project/`) — corpus (จำเป็น)
+
+เดิมเป็นโปรเจกต์เทียบวิธี embed/ค้นหาคดี 5 แบบ (`e5-base`, `e5-large`, `bge-m3`,
+`bge-m3-nitibench`, `BM25`) — dense doc-level index และสคริปต์ build/merge/evaluate ถูกลบแล้ว
+(2026-10-07) ตอนนี้เหลือหน้าที่เป็นแหล่ง corpus + `models_config.py` ให้ `rag_pipeline/`
+(BM25 index + `build_bm25.py` ลบแล้ว 2026-10-09 — ใช้ sparse head ของ bge-m3-nitibench แทน)
+
+```
+README.md                    รายละเอียดเต็ม + ผลเทียบโมเดล + ตัวอย่าง qualitative
+data/corpus.jsonl             corpus ที่ clean แล้ว (embed_text = law + short_text)
+src/build_corpus.py           สร้าง corpus.jsonl จาก judgments_json/
+src/models_config.py          registry ของโมเดล embedding (hf_name, query prefix) — rag_pipeline import ใช้
+qualitative_example_*.txt     ตัวอย่างผลเทียบเชิงคุณภาพ 2 เคส (บันทึกเก่า)
+evaluation_results.json       ผลเทียบ 5 โมเดลแบบ proxy (บันทึกเก่า — index พวกนั้นลบไปแล้ว)
+```
+
+**ผลสรุป (บันทึกเก่า)**: BM25 ชนะบน proxy metric (เพราะ query = headnote ของ doc เอง เอื้อ lexical match)
+แต่ qualitative check ชี้ว่า dense models (โดยเฉพาะ e5-base) เก่งกว่าจริงตอน query ใช้คำที่ไม่
+ตรงกับคำในเอกสารเป๊ะ ๆ (เช่นคำสมัยใหม่ "โซเชียล") — ข้อสรุปนี้เป็นเหตุผลที่ `rag_pipeline/`
+ต้องสร้าง eval set ของตัวเองแทนใช้ proxy นี้
+
+**`rag_pipeline/` ใช้โฟลเดอร์นี้แบบ read-only** ผ่าน path `../embedding_index` (ดู `rag_pipeline/config.py`)
+— ตัดสินใจใช้ `bge-m3-nitibench` เป็น dense retriever หลักของทั้งลำดับขั้น (bake-off ยืนยันอีกที)
+
+## `rag_pipeline/` (เดิม `rag_eval/`) — โปรเจกต์ 2: RAG pipeline กลาง (จำเป็น)
+
+โค้ด retrieval/generation กลางที่ `rag_webapp/` import ไปใช้ — path ถูกเลือกด้วย `ModuleConfig`
+(`src/rag_modules.py`: chunking / hybrid (`lexical="sparse"` เป็น default) / rerank / query_rewrite)
+
+**ยกเลิกการวัดผลเป็น tier/level ทั้งหมดแล้ว (2026-10-09)**: ลบโค้ด ladder (`tier_configs.py`, `run_tier.py`,
+`judge.py`, `judge_sanity_check.py`, `compute_retrieval_metrics.py`, `compare_report.py`, `sparse_experiment.py`,
+`iterative.py`) + `results/tier_*` + BM25 ทิ้งแล้ว — ผู้ใช้จะไม่วัดฝั่ง generation, ไม่รัน tier, ไม่เพิ่มคำถาม eval,
+ไม่ทำ Level 6 — **อย่าเสนองานเหล่านี้กลับมาอีก**
+
+```
+README.md                    โครงสร้าง module + วิธี rebuild index
+PROGRESS_NOTES.md            บันทึกเก่าของช่วงทำ eval ladder (คำสั่งในนั้นรันไม่ได้แล้ว)
+config.py                    รวม path ไปยัง judgments_json/ และ embedding_index/ (sibling reuse)
+src/rag_modules.py           ModuleConfig = flag ของแต่ละ module — rag_webapp ใช้ตัวนี้
+src/pipeline.py              retrieve()/generate() spine กลาง
+src/retrieval/               dense.py, chunk_dense.py, sparse.py, hybrid_fusion.py, rerank.py, query_rewrite.py
+                             + สคริปต์ build: chunk_builder.py, build_chunk_embeddings.py, merge_chunk_embeddings.py, build_doc_sparse.py
+src/generation/              generate_answer.py, prompts.py
+src/eval/build_eval_set.py   (บันทึกเก่า) สร้าง data/eval_questions.jsonl 100 ข้อ — ไม่มีสคริปต์วัดผลใช้แล้ว
+data/                        judgment_chunks.jsonl (535,398 chunks, ตัดตามโครงสร้างคำพิพากษา), docid_index.json, eval_questions.jsonl
+embeddings/judgment_chunks_bge-m3-nitibench/   chunk-level embeddings (~5.4GB; ก้อนใหญ่สุดในโฟลเดอร์นี้)
+embeddings/doc_sparse_bge-m3-nitibench/doc_sparse.npz   sparse head ระดับเอกสาร 58MB — ฝั่ง lexical ของ hybrid (แทน BM25)
+results/                     บันทึกเก่าเท่านั้น: archive_crfcut_chunks/ (ladder เต็ม chunk เดิม), bigger_models_colab/,
+                             sparse_experiment/ (sparse vs BM25)
+```
+
+**ผลสรุปที่เคยวัดไว้ (บันทึกเก่า)**: rerank ให้ retrieval ดีขึ้นสุด; query rewriting ไม่ช่วย retrieval แต่คำตอบดีสุด;
+sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64→.73)
+
+**ต้องมี Ollama รันอยู่ก่อน** (`ollama serve`, models: `scb10x/typhoon2.5-qwen3-4b` สำหรับ
+generation / query rewrite) — ไม่งั้น webapp จะ connection refused
+
+## ผลทดลองโมเดลใหญ่บน Colab — เก็บไว้ที่ `rag_pipeline/results/bigger_models_colab/` (เสร็จแล้ว, archive)
+
+เดิมเป็นโฟลเดอร์ `rag_eval_colab/` (package แยกสำหรับรันบน Colab GPU โดย freeze retrieval ของ
+ladder ไว้แล้วเปลี่ยนแค่ generation model) — **ลบโค้ด/notebook ทิ้งแล้วเมื่อ 2026-10-05** เพราะ
+ผู้ใช้รัน Colab ไม่ได้แล้ว แต่ย้ายผลลัพธ์ (รันซ้ำไม่ได้) มาเก็บไว้: gemma2-27b, qwen2.5-32b-instruct,
+typhoon2.5-qwen3-30b + `comparison_report.md` (สรุป: มีแค่ qwen2.5-32b ที่ชนะ baseline 4B) และ
+README เดิมเป็น `README_colab_package.md` — ผลชุดนี้ใช้ retrieval ของ chunk แบบ crfcut เดิม
+
+## `rag_webapp/` (เดิม `rag_chatbot_webui/`) — เว็บแดชบอร์ดเทียบ RAG สด (จำเป็น, สถานะ: PAUSED)
+
+Dashboard สำหรับรันเทียบ 4 โหมด RAG (Non-RAG / Naive RAG / Advanced RAG / Modular RAG)
+สด ๆ ผ่าน Ollama ในเบราว์เซอร์ — **reuse retrieval code จาก `rag_pipeline/` โดยตรง** (import
+`pipeline.retrieve()` ข้ามโฟลเดอร์ ไม่ได้ก็อปโค้ดมาใหม่)
+
+```
+DESIGN.md            design tokens/theme ของหน้าเว็บ
+design/ui_mockup.html mockup UI (ก่อนโค้ดจริง)
+screenshot.png       screenshot หน้าจอ
+index.html            frontend (static, เสิร์ฟโดย server.py) — หน้าล็อกอิน + 2 โหมด: เทียบ RAG (#compare) / แชท (#chat)
+chat.js               หน้าแชท (ใช้ helper จาก window.RagApp ใน index.html)
+chat.py               logic แชท: LLM router ตัดสินใจว่าต้องค้นไหม + เขียนคำค้นใหม่จากบทสนทนา,
+                        โมดูลเปิด/ปิดได้ (router / decompose / hybrid / rerank; preset Naive/Advanced/Modular)
+db.py                 SQLite (data/app.db): users (PBKDF2), sessions (cookie HttpOnly), compare_runs, chats, chat_messages
+data/app.db           **ข้อมูลผู้ใช้จริง (บัญชี + ประวัติ + แชท) — ห้ามลบ**; สร้างเองตอนรันครั้งแรก
+server.py             dev server: เสิร์ฟ index.html + proxy ไปยัง Ollama local
+                        - /api/auth/{register,login,logout,me}; ทุก /api/* ยกเว้น auth กับ /api/models ต้องล็อกอิน
+                        - /api/history (+ /import, /<id>) = ประวัติหน้าเทียบ ต่อบัญชี
+                        - /api/chats, /api/chats/<id>, POST /api/chats/<id>/messages = แชท (NDJSON:
+                          user_message → route → retrieval? → token… → done/error)
+                        - /api/generate_naive     = dense search บน chunk index (module: chunking)
+                        - /api/generate_advanced  = chunking + hybrid (sparse+dense) + rerank (ModuleConfig)
+                        - /api/generate_modular   = query decomposition + per-sub-issue retrieval
+                        - การ์ด RAG ทั้ง 3 รับ `filters: {top_k 1-10, year_from, year_to}` (ปี พ.ศ.)
+                          กรองปีตั้งแต่ตอนค้น ผ่าน `year_range` ของ rag_pipeline (retrieval/year_filter.py)
+                        - /api/case/<docid>       = คดีเต็มจาก judgments_json/ (หน้าต่างดูคดี)
+                        - ส่ง `"stream": true` แล้วได้ NDJSON (meta → token… → done)
+tests/test_server.py  unit tests (mock Ollama, ไม่ต้องมี GPU/embeddings) — ครอบคลุม JSON-parsing
+                        retry, query decomposition, dedup, streaming, filters, error→HTTP-status mapping
+tests/test_accounts_chat.py  บัญชี/session, History ต่อบัญชี, router + โมดูลแชท, chat streaming + การบันทึก
+                        (ใช้ฐานข้อมูลชั่วคราวเสมอ ไม่แตะ data/app.db)
+```
+
+หน้าเว็บ (index.html, เพิ่ม 2026-10-12): streaming + ปุ่ม STOP, ดูคดีเต็ม, History (ต่อบัญชี)/Filters (แยกค่าหน้าเทียบกับแชท),
+ไฮไลต์คดีที่หลายการ์ดค้นเจอตรงกัน, ตัวอย่างคำถาม, Export Markdown/JSON, คำเตือนกฎหมายที่ footer,
+รองรับมือถือ (เมนู ☰), ธีมมืด (สีเป็น CSS variables `--c-*` ใน `<style>` สลับด้วย `html.dark`)
+
+รันด้วย `python server.py` แล้วเปิด `http://127.0.0.1:8000/` — **ต้องมี `ollama serve` รันอยู่**
+สถานะ: การ์ดทั้ง 4 ใช้งานได้ (LIVE) แล้ว แต่ผู้ใช้ขอพักงานนี้ไว้เมื่อ 2026-08-20
+
+**ก่อน deploy ใช้จริง**: รัน `python -m unittest discover -s tests -v` จากในโฟลเดอร์นี้ก่อนเสมอ
+(84 tests, <1 วินาที, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
+stripping, sub-query truncation, case_number dedup, error→HTTP-status mapping) แล้วต่อด้วย manual
+smoke test กับ Ollama จริง: ยิงทั้ง 4 การ์ดด้วยคำถามจริง, เช็ค Thai encoding บน browser, ลองยิง
+Advanced/Modular RAG พร้อมกันหลาย request ดู GPU/CPU contention, และตรวจว่า error message
+เวลา `ollama serve` ไม่รันอยู่แสดงผลชัดเจนบน UI ไม่ใช่ค้าง/เด้ง
+
+## `.claude/` — โฟลเดอร์ config ของ Claude Code (โฟลเดอร์ระบบ)
+
+ปัจจุบัน**ว่างเปล่า** (ลิงก์เก่าไปยัง `.claude/plans/rag-wondrous-coral.md` ถูกลบออกจากเอกสารแล้ว 2026-10-07)
+
+---
+
+## ข้อควรรู้ก่อนแก้ไข/รันโค้ดในโปรเจกต์นี้
+
+- **Path เชื่อมกันแบบ relative เป็น sibling folder** (`../embedding_index`, `../judgments_json`
+  ใน `rag_pipeline/config.py`) — **ห้ามย้าย/เปลี่ยนชื่อโฟลเดอร์ระดับบนสุด** เพราะจะพังทุกโปรเจกต์ที่อ้างถึง
+- งานหนัก (build embeddings) ทุกตัวถูกออกแบบให้ **checkpoint/resumable**
+  เจตนา — ถ้า process ถูก kill กลางทาง ให้รันคำสั่งเดิมซ้ำ มันจะข้ามงานที่เสร็จแล้วเอง
+- เครื่อง local มี GPU 6GB (RTX 2060) — เวลารัน retrieval + Ollama generation พร้อมกัน
+  ให้ย้าย retrieval ไปรันบน CPU (ดู `config.RETRIEVAL_DEVICE` ใน `rag_pipeline/`) ไม่งั้น VRAM ชนกัน
+- Windows + locale ไทย (cp874): เขียนภาษาไทยลง stdout/ไฟล์ ต้อง
+  `sys.stdout.reconfigure(encoding="utf-8")` ไม่งั้นได้ mojibake แบบไม่มี error เตือน
+- โมเดลที่ใช้ทั้งหมดรันผ่าน **Ollama local** (`http://localhost:11434`) — เช็คก่อนว่า
+  `ollama serve` รันอยู่ ก่อนจะรัน webapp หรือสคริปต์ generation ใด ๆ

@@ -1,0 +1,259 @@
+"""
+SQLite storage for the webui: accounts + login sessions, each account's
+comparison-run history (the comparison dashboard) and chats (the chat page).
+
+One file (data/app.db), stdlib only. Every call opens its own short-lived
+connection, which keeps it safe under ThreadingHTTPServer without sharing a
+connection across threads. Passwords are stored as salted PBKDF2-SHA256.
+"""
+import hashlib
+import hmac
+import json
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+
+DB_PATH = Path(__file__).resolve().parent / "data" / "app.db"
+
+SESSION_TTL_SEC = 30 * 24 * 3600
+PBKDF2_ITERATIONS = 200_000
+USERNAME_MIN, USERNAME_MAX = 3, 32
+PASSWORD_MIN = 6
+COMPARE_LIST_LIMIT = 200
+CHAT_TITLE_MAX = 80
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    pw_salt TEXT NOT NULL,
+    pw_hash TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS compare_runs (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ts REAL NOT NULL,
+    model TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    filters TEXT,
+    results TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS compare_runs_user_ts ON compare_runs(user_id, ts DESC);
+CREATE TABLE IF NOT EXISTS chats (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    settings TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chats_user_updated ON chats(user_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    meta TEXT,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_messages_chat ON chat_messages(chat_id, id);
+"""
+
+
+def _dumps(obj):
+    return None if obj is None else json.dumps(obj, ensure_ascii=False)
+
+
+def _loads(text):
+    return None if text is None else json.loads(text)
+
+
+def _hash_password(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), PBKDF2_ITERATIONS).hex()
+
+
+def validate_credentials(username, password):
+    """Normalized username, or ValueError with a message the UI can show."""
+    if not isinstance(username, str) or not isinstance(password, str):
+        raise ValueError("ต้องระบุชื่อผู้ใช้และรหัสผ่าน")
+    username = username.strip()
+    if not USERNAME_MIN <= len(username) <= USERNAME_MAX or any(ch.isspace() for ch in username):
+        raise ValueError(f"ชื่อผู้ใช้ต้องยาว {USERNAME_MIN}-{USERNAME_MAX} ตัวอักษรและไม่มีช่องว่าง")
+    if len(password) < PASSWORD_MIN:
+        raise ValueError(f"รหัสผ่านต้องยาวอย่างน้อย {PASSWORD_MIN} ตัวอักษร")
+    return username
+
+
+class Store:
+    def __init__(self, path=DB_PATH):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(SCHEMA)
+
+    def _connect(self):
+        conn = sqlite3.connect(self.path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        return _Closing(conn)
+
+    # ---- accounts / sessions ----
+
+    def create_user(self, username, password):
+        username = validate_credentials(username, password)
+        salt = secrets.token_hex(16)
+        try:
+            with self._connect() as conn:
+                cur = conn.execute("INSERT INTO users (username, pw_salt, pw_hash, created_at) VALUES (?, ?, ?, ?)",
+                                   (username, salt, _hash_password(password, salt), time.time()))
+                return {"id": cur.lastrowid, "username": username}
+        except sqlite3.IntegrityError:
+            raise ValueError("ชื่อผู้ใช้นี้มีคนใช้แล้ว") from None
+
+    def verify_user(self, username, password):
+        """The user dict when the password matches, else None."""
+        if not isinstance(username, str) or not isinstance(password, str):
+            return None
+        with self._connect() as conn:
+            row = conn.execute("SELECT id, username, pw_salt, pw_hash FROM users WHERE username = ?",
+                               (username.strip(),)).fetchone()
+        if row is None or not hmac.compare_digest(_hash_password(password, row["pw_salt"]), row["pw_hash"]):
+            return None
+        return {"id": row["id"], "username": row["username"]}
+
+    def create_session(self, user_id):
+        token = secrets.token_urlsafe(32)
+        with self._connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE expires_at < ?", (time.time(),))
+            conn.execute("INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)",
+                         (token, user_id, time.time() + SESSION_TTL_SEC))
+        return token
+
+    def user_for_session(self, token):
+        if not token:
+            return None
+        with self._connect() as conn:
+            row = conn.execute("SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id "
+                               "WHERE s.token = ? AND s.expires_at > ?", (token, time.time())).fetchone()
+        return dict(row) if row else None
+
+    def delete_session(self, token):
+        with self._connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+
+    # ---- comparison-run history ----
+
+    def add_compare_run(self, user_id, run, ts=None):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO compare_runs (user_id, ts, model, prompt, filters, results) VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, ts or time.time(), run["model"], run["prompt"], _dumps(run.get("filters")),
+                 _dumps(run["results"])))
+            return cur.lastrowid
+
+    def list_compare_runs(self, user_id, limit=COMPARE_LIST_LIMIT):
+        """Newest first, full entries (the UI restores a run without another request)."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id, ts, model, prompt, filters, results FROM compare_runs "
+                                "WHERE user_id = ? ORDER BY ts DESC, id DESC LIMIT ?", (user_id, limit)).fetchall()
+        return [self._run_row(r) for r in rows]
+
+    @staticmethod
+    def _run_row(r):
+        return {"id": r["id"], "ts": r["ts"], "model": r["model"], "prompt": r["prompt"],
+                "filters": _loads(r["filters"]), "results": _loads(r["results"])}
+
+    def delete_compare_run(self, user_id, run_id):
+        with self._connect() as conn:
+            return conn.execute("DELETE FROM compare_runs WHERE id = ? AND user_id = ?",
+                                (run_id, user_id)).rowcount > 0
+
+    def clear_compare_runs(self, user_id):
+        with self._connect() as conn:
+            conn.execute("DELETE FROM compare_runs WHERE user_id = ?", (user_id,))
+
+    # ---- chats ----
+
+    def create_chat(self, user_id, title, settings=None):
+        now = time.time()
+        with self._connect() as conn:
+            cur = conn.execute("INSERT INTO chats (user_id, title, settings, created_at, updated_at) "
+                               "VALUES (?, ?, ?, ?, ?)", (user_id, title[:CHAT_TITLE_MAX], _dumps(settings), now, now))
+            return self.get_chat(user_id, cur.lastrowid, conn=conn, with_messages=False)
+
+    def list_chats(self, user_id):
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id, title, created_at, updated_at FROM chats WHERE user_id = ? "
+                                "ORDER BY updated_at DESC, id DESC", (user_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_chat(self, user_id, chat_id, conn=None, with_messages=True):
+        """The chat (with its messages, oldest first) if it belongs to user_id, else None."""
+        if conn is None:
+            with self._connect() as conn:
+                return self.get_chat(user_id, chat_id, conn=conn, with_messages=with_messages)
+        row = conn.execute("SELECT id, title, settings, created_at, updated_at FROM chats WHERE id = ? AND user_id = ?",
+                           (chat_id, user_id)).fetchone()
+        if row is None:
+            return None
+        chat = dict(row)
+        chat["settings"] = _loads(chat["settings"])
+        if with_messages:
+            msgs = conn.execute("SELECT id, role, content, meta, created_at FROM chat_messages WHERE chat_id = ? "
+                                "ORDER BY id", (chat_id,)).fetchall()
+            chat["messages"] = [dict(m, meta=_loads(m["meta"])) for m in msgs]
+        return chat
+
+    def update_chat(self, user_id, chat_id, title=None, settings=None):
+        sets, args = [], []
+        if title is not None:
+            sets.append("title = ?")
+            args.append(title[:CHAT_TITLE_MAX])
+        if settings is not None:
+            sets.append("settings = ?")
+            args.append(_dumps(settings))
+        if not sets:
+            return self.get_chat(user_id, chat_id, with_messages=False) is not None
+        with self._connect() as conn:
+            return conn.execute(f"UPDATE chats SET {', '.join(sets)} WHERE id = ? AND user_id = ?",
+                                (*args, chat_id, user_id)).rowcount > 0
+
+    def delete_chat(self, user_id, chat_id):
+        with self._connect() as conn:
+            return conn.execute("DELETE FROM chats WHERE id = ? AND user_id = ?", (chat_id, user_id)).rowcount > 0
+
+    def add_message(self, chat_id, role, content, meta=None):
+        now = time.time()
+        with self._connect() as conn:
+            cur = conn.execute("INSERT INTO chat_messages (chat_id, role, content, meta, created_at) "
+                               "VALUES (?, ?, ?, ?, ?)", (chat_id, role, content, _dumps(meta), now))
+            conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
+            return {"id": cur.lastrowid, "role": role, "content": content, "meta": meta, "created_at": now}
+
+
+class _Closing:
+    """sqlite3's own context manager commits/rolls back but never closes;
+    this does both, so each Store call really is one short-lived connection."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self.conn
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self.conn.commit()
+            else:
+                self.conn.rollback()
+        finally:
+            self.conn.close()
