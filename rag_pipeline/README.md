@@ -4,12 +4,9 @@ The shared retrieval/generation code for RAG over `judgments_json/` (Thai Suprem
 Court "ฎีกา" judgments). `rag_webapp/` imports `pipeline.retrieve()` from here
 rather than wiring retrievers itself.
 
-> **2026-10-09:** the tiered evaluation ladder (Levels 1-6: `tier_configs.py`,
-> `run_tier.py`, `judge.py`, `compute_retrieval_metrics.py`, `compare_report.py`,
-> `iterative.py`) and its `results/tier_*` folders were deleted, and so was BM25.
-> Earlier results are kept as records in `results/archive_crfcut_chunks/`,
-> `results/bigger_models_colab/` and `results/sparse_experiment/`, and in
-> `PROGRESS_NOTES.md`.
+> **2026-10-13:** the old evaluation work is deleted: the tiered ladder code, BM25,
+> the eval question set, and all experiment records (`results/`, `PROGRESS_NOTES.md`).
+> Only the code the live system uses, plus the index build scripts, remains.
 
 Uses the sibling `embedding_index/` read-only (`data/corpus.jsonl`,
 `src/models_config.py`). Generation and query rewriting run on local Ollama
@@ -42,6 +39,3 @@ python src/retrieval/merge_chunk_embeddings.py bge-m3-nitibench
 # Doc-level sparse matrix (~25 min GPU)
 python src/retrieval/build_doc_sparse.py
 ```
-
-`data/eval_questions.jsonl` (100 synthetic questions, built by
-`src/eval/build_eval_set.py`) is kept as a record. No metrics scripts use it now.

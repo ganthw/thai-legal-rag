@@ -24,17 +24,20 @@ rag_production_bundle/              สำเนาสำหรับ deploy: em
 
 **เปลี่ยนชื่อโฟลเดอร์ 2026-10-07**: `embedding_project/` → `embedding_index/`,
 `rag_chatbot_webui/` → `rag_webapp/` (ทั้งระดับบนและใน bundle; ตัวแปรใน config เป็น
-`EMBEDDING_INDEX_DIR`/`EMBEDDING_INDEX_SRC`) — ไฟล์ใน `results/` ที่เป็นบันทึกเก่ายังเรียกชื่อเดิมอยู่
+`EMBEDDING_INDEX_DIR`/`EMBEDDING_INDEX_SRC`)
 
 ลำดับเวลาโดยประมาณ: `embedding_project` (ปลาย ก.ค. 2026) → `rag_eval` (ต้น–กลาง ส.ค.) →
 Colab bigger-model (8–11 ส.ค.) → `rag_chatbot_webui` (17–20 ส.ค.) → re-chunk ตามโครงสร้างคำพิพากษา + จัดระเบียบ (ต.ค. 2026).
 
 **ทำความสะอาดแล้วเมื่อ 2026-09-09**: ลบ `legal_datasets/` ทิ้ง (เป็น dataset ที่โหลดมาเช็คว่า
-join กับ `judgments_json/` ได้ไหม แล้วพบว่าไม่ได้ใช้จริง — มีคอมเมนต์ยืนยันใน
-`rag_pipeline/src/eval/build_eval_set.py`) และลบไฟล์ขยะ `__pycache__/`, `*.pyc`,
+join กับ `judgments_json/` ได้ไหม แล้วพบว่าไม่ได้ใช้จริง) และลบไฟล์ขยะ `__pycache__/`, `*.pyc`,
 log ค้าง (`judge4_run.log`, `judge5_run.log`, `tier4_run.log`, `tier5_run.log`,
 `server.err.log`, `server.out.log`) ทั่วโปรเจกต์ — ไฟล์เหล่านี้ regenerate ได้เองเวลารันใหม่
 ไม่ต้องเสียดาย
+
+**ลบบันทึกการทดลองเก่าทั้งหมดแล้วเมื่อ 2026-10-13** (ผู้ใช้สั่ง): `rag_pipeline/results/` (archive_crfcut_chunks,
+bigger_models_colab, sparse_experiment), `PROGRESS_NOTES.md`, `src/eval/` + `data/eval_questions.jsonl`,
+`embedding_index/evaluation_results.json` + `qualitative_example_*.txt` — เหลือแค่โค้ดที่ระบบใช้จริง + สคริปต์ build index
 
 ---
 
@@ -55,27 +58,18 @@ log ค้าง (`judge4_run.log`, `judge5_run.log`, `tier4_run.log`, `tier5_ru
 
 ## `embedding_index/` (เดิม `embedding_project/`) — corpus (จำเป็น)
 
-เดิมเป็นโปรเจกต์เทียบวิธี embed/ค้นหาคดี 5 แบบ (`e5-base`, `e5-large`, `bge-m3`,
-`bge-m3-nitibench`, `BM25`) — dense doc-level index และสคริปต์ build/merge/evaluate ถูกลบแล้ว
-(2026-10-07) ตอนนี้เหลือหน้าที่เป็นแหล่ง corpus + `models_config.py` ให้ `rag_pipeline/`
-(BM25 index + `build_bm25.py` ลบแล้ว 2026-10-09 — ใช้ sparse head ของ bge-m3-nitibench แทน)
+เดิมเป็นโปรเจกต์เทียบวิธี embed 5 แบบ — ของเก่าลบหมดแล้ว ตอนนี้เหลือหน้าที่เป็นแหล่ง corpus +
+`models_config.py` ให้ `rag_pipeline/`
 
 ```
-README.md                    รายละเอียดเต็ม + ผลเทียบโมเดล + ตัวอย่าง qualitative
-data/corpus.jsonl             corpus ที่ clean แล้ว (embed_text = law + short_text)
+README.md                    อธิบาย corpus + Encoding gotcha
+data/corpus.jsonl             corpus ที่ clean แล้ว (embed_text = law + short_text) — ไม่อยู่ใน git
 src/build_corpus.py           สร้าง corpus.jsonl จาก judgments_json/
 src/models_config.py          registry ของโมเดล embedding (hf_name, query prefix) — rag_pipeline import ใช้
-qualitative_example_*.txt     ตัวอย่างผลเทียบเชิงคุณภาพ 2 เคส (บันทึกเก่า)
-evaluation_results.json       ผลเทียบ 5 โมเดลแบบ proxy (บันทึกเก่า — index พวกนั้นลบไปแล้ว)
 ```
 
-**ผลสรุป (บันทึกเก่า)**: BM25 ชนะบน proxy metric (เพราะ query = headnote ของ doc เอง เอื้อ lexical match)
-แต่ qualitative check ชี้ว่า dense models (โดยเฉพาะ e5-base) เก่งกว่าจริงตอน query ใช้คำที่ไม่
-ตรงกับคำในเอกสารเป๊ะ ๆ (เช่นคำสมัยใหม่ "โซเชียล") — ข้อสรุปนี้เป็นเหตุผลที่ `rag_pipeline/`
-ต้องสร้าง eval set ของตัวเองแทนใช้ proxy นี้
-
 **`rag_pipeline/` ใช้โฟลเดอร์นี้แบบ read-only** ผ่าน path `../embedding_index` (ดู `rag_pipeline/config.py`)
-— ตัดสินใจใช้ `bge-m3-nitibench` เป็น dense retriever หลักของทั้งลำดับขั้น (bake-off ยืนยันอีกที)
+— dense retriever หลักคือ `bge-m3-nitibench` (fix ไว้ที่ `config.DENSE_MODEL_KEY`)
 
 ## `rag_pipeline/` (เดิม `rag_eval/`) — โปรเจกต์ 2: RAG pipeline กลาง (จำเป็น)
 
@@ -89,34 +83,27 @@ evaluation_results.json       ผลเทียบ 5 โมเดลแบบ p
 
 ```
 README.md                    โครงสร้าง module + วิธี rebuild index
-PROGRESS_NOTES.md            บันทึกเก่าของช่วงทำ eval ladder (คำสั่งในนั้นรันไม่ได้แล้ว)
 config.py                    รวม path ไปยัง judgments_json/ และ embedding_index/ (sibling reuse)
 src/rag_modules.py           ModuleConfig = flag ของแต่ละ module — rag_webapp ใช้ตัวนี้
 src/pipeline.py              retrieve()/generate() spine กลาง
 src/retrieval/               dense.py, chunk_dense.py, sparse.py, hybrid_fusion.py, rerank.py, query_rewrite.py
                              + สคริปต์ build: chunk_builder.py, build_chunk_embeddings.py, merge_chunk_embeddings.py, build_doc_sparse.py
 src/generation/              generate_answer.py, prompts.py
-src/eval/build_eval_set.py   (บันทึกเก่า) สร้าง data/eval_questions.jsonl 100 ข้อ — ไม่มีสคริปต์วัดผลใช้แล้ว
-data/                        judgment_chunks.jsonl (535,398 chunks, ตัดตามโครงสร้างคำพิพากษา), docid_index.json, eval_questions.jsonl
+data/                        judgment_chunks.jsonl (535,398 chunks, ตัดตามโครงสร้างคำพิพากษา), docid_index.json — ไม่อยู่ใน git
 embeddings/judgment_chunks_bge-m3-nitibench/   chunk-level embeddings (~5.4GB; ก้อนใหญ่สุดในโฟลเดอร์นี้)
 embeddings/doc_sparse_bge-m3-nitibench/doc_sparse.npz   sparse head ระดับเอกสาร 58MB — ฝั่ง lexical ของ hybrid (แทน BM25)
-results/                     บันทึกเก่าเท่านั้น: archive_crfcut_chunks/ (ladder เต็ม chunk เดิม), bigger_models_colab/,
-                             sparse_experiment/ (sparse vs BM25)
 ```
 
-**ผลสรุปที่เคยวัดไว้ (บันทึกเก่า)**: rerank ให้ retrieval ดีขึ้นสุด; query rewriting ไม่ช่วย retrieval แต่คำตอบดีสุด;
+**ผลสรุปที่เคยวัดไว้ (ไฟล์ผลลบแล้ว เหลือแค่ข้อสรุป)**: rerank ให้ retrieval ดีขึ้นสุด; query rewriting ไม่ช่วย retrieval แต่คำตอบดีสุด;
 sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64→.73)
 
 **ต้องมี Ollama รันอยู่ก่อน** (`ollama serve`, models: `scb10x/typhoon2.5-qwen3-4b` สำหรับ
 generation / query rewrite) — ไม่งั้น webapp จะ connection refused
 
-## ผลทดลองโมเดลใหญ่บน Colab — เก็บไว้ที่ `rag_pipeline/results/bigger_models_colab/` (เสร็จแล้ว, archive)
+## ผลทดลองโมเดลใหญ่บน Colab (ลบไฟล์ผลแล้ว 2026-10-13)
 
-เดิมเป็นโฟลเดอร์ `rag_eval_colab/` (package แยกสำหรับรันบน Colab GPU โดย freeze retrieval ของ
-ladder ไว้แล้วเปลี่ยนแค่ generation model) — **ลบโค้ด/notebook ทิ้งแล้วเมื่อ 2026-10-05** เพราะ
-ผู้ใช้รัน Colab ไม่ได้แล้ว แต่ย้ายผลลัพธ์ (รันซ้ำไม่ได้) มาเก็บไว้: gemma2-27b, qwen2.5-32b-instruct,
-typhoon2.5-qwen3-30b + `comparison_report.md` (สรุป: มีแค่ qwen2.5-32b ที่ชนะ baseline 4B) และ
-README เดิมเป็น `README_colab_package.md` — ผลชุดนี้ใช้ retrieval ของ chunk แบบ crfcut เดิม
+เคยเทียบ generation model ใหญ่บน Colab (gemma2-27b, qwen2.5-32b-instruct, typhoon2.5-qwen3-30b)
+— สรุป: มีแค่ qwen2.5-32b ที่ชนะ baseline typhoon 4B
 
 ## `rag_webapp/` (เดิม `rag_chatbot_webui/`) — เว็บแดชบอร์ดเทียบ RAG สด (จำเป็น, สถานะ: PAUSED)
 
@@ -177,8 +164,7 @@ Advanced/Modular RAG พร้อมกันหลาย request ดู GPU/CPU
 repo เดียวที่โฟลเดอร์บนสุด (branch `main`) — first commit = สถานะ ณ 2026-10-13 ไม่เก็บประวัติก่อนหน้า
 track แค่ `embedding_index/`, `rag_pipeline/`, `rag_webapp/` + `CLAUDE.md` (allowlist ใน `.gitignore`) — ไม่ track:
 `judgments_json/`, `rag_production_bundle/`, ข้อมูลใหญ่ที่สร้างใหม่ได้ (`*/data/`, `rag_pipeline/embeddings/`),
-`rag_webapp/data/app.db` (ข้อมูลผู้ใช้จริง — ห้าม commit เด็ดขาด) และบันทึกการทดลองเก่า (`rag_pipeline/results/`,
-`PROGRESS_NOTES.md`, `src/eval/`, `embedding_index/evaluation_results.json`, `qualitative_example_*.txt` — ยังอยู่บนดิสก์)
+`rag_webapp/data/app.db` (ข้อมูลผู้ใช้จริง — ห้าม commit เด็ดขาด)
 
 ## ข้อควรรู้ก่อนแก้ไข/รันโค้ดในโปรเจกต์นี้
 

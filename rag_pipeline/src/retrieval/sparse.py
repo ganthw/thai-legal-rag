@@ -6,10 +6,10 @@ Encoding follows FlagEmbedding's BGE-M3 recipe without adding that
 dependency: token weight = relu(sparse_linear(last_hidden_state)), max per
 token id, special tokens dropped; score = dot product over shared tokens.
 
-Doc vectors are built over the same doc-level text BM25 uses (corpus.jsonl
-embed_text = law + short_text) by build_doc_sparse.py and stored as one CSR
-matrix. Measured on a 20k-doc subset (results/sparse_experiment/) this beat
-BM25 clearly: Hit@5 .66 vs .43 alone, .72 vs .61 fused with dense chunks.
+Doc vectors are built over the doc-level text (corpus.jsonl embed_text =
+law + short_text) by build_doc_sparse.py and stored as one CSR matrix. It
+replaced BM25 as the lexical side of hybrid search (2026-10): on a 20k-doc
+subset it scored Hit@5 .66 vs .43 alone, .72 vs .61 fused with dense chunks.
 """
 import os
 import sys

@@ -17,19 +17,15 @@ JUDGMENTS_INDEX_CSV = os.path.join(JUDGMENTS_JSON_DIR, "index.csv")
 EMBEDDING_INDEX_DIR = os.path.join(DATASET_ROOT, "embedding_index")
 EMBEDDING_INDEX_SRC = os.path.join(EMBEDDING_INDEX_DIR, "src")
 CORPUS_PATH = os.path.join(EMBEDDING_INDEX_DIR, "data", "corpus.jsonl")
-EMB_ROOT = os.path.join(EMBEDDING_INDEX_DIR, "embeddings")
 
 DATA_DIR = os.path.join(ROOT, "data")
-EVAL_QUESTIONS_PATH = os.path.join(DATA_DIR, "eval_questions.jsonl")
 # Structure-aware chunks (common/judgment_chunker.py). They replaced the crfcut
-# greedy-packed chunks in 2026-10; that run's results are in results/archive_crfcut_chunks/.
+# greedy-packed chunks in 2026-10.
 CHUNK_INDEX_TAG = "judgment_chunks"
 CHUNKS_PATH = os.path.join(DATA_DIR, f"{CHUNK_INDEX_TAG}.jsonl")
 DOCID_INDEX_PATH = os.path.join(DATA_DIR, "docid_index.json")
 
 CHUNK_EMB_ROOT = os.path.join(ROOT, "embeddings")
-
-RESULTS_DIR = os.path.join(ROOT, "results")
 
 # --- Ollama models (all local) ---
 OLLAMA_BASE_URL = "http://localhost:11434"

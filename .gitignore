@@ -15,13 +15,6 @@
 # Real user accounts and chats -- never commit
 /rag_webapp/data/
 
-# Old experiment records (kept on disk only, not part of the current system)
-/rag_pipeline/results/
-/rag_pipeline/PROGRESS_NOTES.md
-/rag_pipeline/src/eval/
-/embedding_index/evaluation_results.json
-/embedding_index/qualitative_example_*.txt
-
 # Python / tooling junk
 __pycache__/
 *.py[cod]
