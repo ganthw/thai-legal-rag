@@ -172,6 +172,14 @@ Advanced/Modular RAG พร้อมกันหลาย request ดู GPU/CPU
 
 ---
 
+## Git (เริ่ม 2026-10-13)
+
+repo เดียวที่โฟลเดอร์บนสุด (branch `main`) — first commit = สถานะ ณ 2026-10-13 ไม่เก็บประวัติก่อนหน้า
+track แค่ `embedding_index/`, `rag_pipeline/`, `rag_webapp/` + `CLAUDE.md` (allowlist ใน `.gitignore`) — ไม่ track:
+`judgments_json/`, `rag_production_bundle/`, ข้อมูลใหญ่ที่สร้างใหม่ได้ (`*/data/`, `rag_pipeline/embeddings/`),
+`rag_webapp/data/app.db` (ข้อมูลผู้ใช้จริง — ห้าม commit เด็ดขาด) และบันทึกการทดลองเก่า (`rag_pipeline/results/`,
+`PROGRESS_NOTES.md`, `src/eval/`, `embedding_index/evaluation_results.json`, `qualitative_example_*.txt` — ยังอยู่บนดิสก์)
+
 ## ข้อควรรู้ก่อนแก้ไข/รันโค้ดในโปรเจกต์นี้
 
 - **Path เชื่อมกันแบบ relative เป็น sibling folder** (`../embedding_index`, `../judgments_json`
