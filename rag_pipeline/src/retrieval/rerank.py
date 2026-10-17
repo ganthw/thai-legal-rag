@@ -13,11 +13,11 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 import config  # noqa: E402
 
-from sentence_transformers import CrossEncoder  # noqa: E402
 
 
 class Reranker:
     def __init__(self, model_name=config.RERANKER_MODEL, device="cuda"):
+        from sentence_transformers import CrossEncoder  # lazy: remote mode never loads torch
         self.model = CrossEncoder(model_name, device=device)
 
     def score(self, query, texts):

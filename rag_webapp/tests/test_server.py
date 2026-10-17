@@ -113,6 +113,31 @@ class OllamaGenerateTests(unittest.TestCase):
         result = server.ollama_generate("some-model", "prompt")
         self.assertIsNone(result["tokens_per_sec"])
 
+    @patch("server.ollama_request")
+    def test_same_num_ctx_on_every_call(self, mock_req):
+        """A differing num_ctx makes Ollama reload the model, so generation
+        and the JSON calls (router, decomposition) must send the same one."""
+        mock_req.return_value = {"response": "{}"}
+        server.ollama_generate("some-model", "prompt")
+        server.ollama_generate_json("some-model", "prompt")
+        sent = [c.args[1]["options"]["num_ctx"] for c in mock_req.call_args_list]
+        self.assertEqual(sent, [server.NUM_CTX, server.NUM_CTX])
+
+
+class OllamaBaseUrlTests(unittest.TestCase):
+    def test_default(self):
+        self.assertEqual(server.ollama_base_url(None), "http://127.0.0.1:11434")
+
+    def test_ollama_style_values(self):
+        self.assertEqual(server.ollama_base_url("0.0.0.0"), "http://127.0.0.1:11434")
+        self.assertEqual(server.ollama_base_url("0.0.0.0:11500"), "http://127.0.0.1:11500")
+        self.assertEqual(server.ollama_base_url("gpu-box:11434"), "http://gpu-box:11434")
+
+    def test_full_url_kept(self):
+        self.assertEqual(server.ollama_base_url("https://llm.example.com:443/"),
+                         "https://llm.example.com:443")
+        self.assertEqual(server.ollama_base_url("https://llm.example.com"), "https://llm.example.com")
+
 
 class ModularRagDecomposeTests(unittest.TestCase):
     """_decompose must never take down the whole request just because the
@@ -430,6 +455,102 @@ class DoGetRoutingTests(unittest.TestCase):
         h.do_GET()
         status, _ = h._sent[0]
         self.assertEqual(status, 502)
+
+
+ALL_INDEX_FILES = {"chunks": True, "docid_index": True, "chunk_embeddings": True,
+                   "doc_sparse": True, "judgments_index": True}
+
+
+@patch("server.index_files", return_value=ALL_INDEX_FILES)
+class HealthTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(server.retrieval_models, "_load_error", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def get_health(self):
+        h = make_handler(path="/api/health", user=None)
+        h.do_GET()
+        return h._sent[0]
+
+    @patch("server.ollama_request")
+    def test_all_ok_returns_200(self, mock_req, _files):
+        mock_req.return_value = {"models": [{"name": "typhoon:4b"}, {"name": "bge-m3-embed"}]}
+        status, obj = self.get_health()
+        self.assertEqual(status, 200)
+        self.assertTrue(obj["ok"] and obj["db"]["ok"] and obj["index"]["ok"] and obj["llm"]["ok"])
+        self.assertEqual(obj["llm"]["models"], ["typhoon:4b"])
+        self.assertEqual(obj["llm"]["num_ctx"], server.NUM_CTX)
+
+    @patch("server.ollama_request", side_effect=ConnectionRefusedError("down"))
+    def test_ollama_down_returns_503(self, _req, _files):
+        status, obj = self.get_health()
+        self.assertEqual(status, 503)
+        self.assertFalse(obj["llm"]["ok"])
+        self.assertIn("down", obj["llm"]["error"])
+        self.assertTrue(obj["db"]["ok"])
+
+    @patch("server.ollama_request", return_value={"models": [{"name": "bge-m3-embed"}]})
+    def test_no_chat_model_returns_503(self, _req, _files):
+        status, obj = self.get_health()
+        self.assertEqual(status, 503)
+        self.assertFalse(obj["llm"]["ok"])
+
+    @patch("server.ollama_request", return_value={"models": [{"name": "typhoon:4b"}]})
+    def test_missing_index_file_returns_503(self, _req, files):
+        files.return_value = {**ALL_INDEX_FILES, "doc_sparse": False}
+        status, obj = self.get_health()
+        self.assertEqual(status, 503)
+        self.assertFalse(obj["index"]["ok"])
+        self.assertFalse(obj["index"]["files"]["doc_sparse"])
+
+    @patch("server.ollama_request", return_value={"models": [{"name": "typhoon:4b"}]})
+    def test_model_load_error_reported(self, _req, _files):
+        server.retrieval_models._load_error = "out of memory"
+        status, obj = self.get_health()
+        self.assertEqual(status, 503)
+        self.assertEqual(obj["index"]["error"], "out of memory")
+
+    @patch("server.ollama_request", return_value={"models": [{"name": "typhoon:4b"}]})
+    def test_db_failure_returns_503(self, _req, _files):
+        with patch.object(server.get_store(), "ping", side_effect=RuntimeError("disk gone")):
+            status, obj = self.get_health()
+        self.assertEqual(status, 503)
+        self.assertEqual(obj["db"], {"ok": False, "error": "disk gone"})
+
+
+class WarmupTests(unittest.TestCase):
+    """The GPU endpoint is pinged on login/page load so its cold start overlaps
+    with the user typing; local models need no ping."""
+
+    def setUp(self):
+        self.rm = server.RetrievalModels()
+
+    def test_noop_without_endpoint(self):
+        self.assertFalse(self.rm.remote)
+        self.rm.warmup_async()  # must not raise or start anything
+        self.assertEqual(self.rm._last_warmup, 0.0)
+
+    @patch("server.threading.Thread")
+    def test_pings_endpoint_at_most_once_per_interval(self, thread):
+        self.rm._remote_client = MagicMock()
+        self.rm.warmup_async()
+        self.rm.warmup_async()
+        thread.assert_called_once()
+        thread.call_args.kwargs["target"]()
+        self.rm._remote_client.run.assert_called_once_with({"op": "warmup"})
+
+    @patch("server.retrieval_models")
+    def test_login_triggers_warmup(self, rm):
+        get_store = server.get_store()
+        try:
+            get_store.create_user("warmup_user", "password123")
+        except ValueError:
+            pass
+        h = make_handler(path="/api/auth/login", body={"username": "warmup_user", "password": "password123"})
+        h.do_POST()
+        self.assertEqual(h._sent[0][0], 200)
+        rm.warmup_async.assert_called_once()
 
 
 def ollama_ndjson(*objs):

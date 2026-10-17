@@ -27,8 +27,27 @@ DOCID_INDEX_PATH = os.path.join(DATA_DIR, "docid_index.json")
 
 CHUNK_EMB_ROOT = os.path.join(ROOT, "embeddings")
 
-# --- Ollama models (all local) ---
-OLLAMA_BASE_URL = "http://localhost:11434"
+
+
+def ollama_base_url(value):
+    """OLLAMA_HOST as a base URL. Accepts Ollama's own forms ("host:port",
+    "0.0.0.0", full URL); 0.0.0.0 is a bind address, so connect to localhost."""
+    url = (value or "127.0.0.1:11434").strip().rstrip("/")
+    if "://" in url:  # full URL (e.g. behind a proxy): keep its port as given
+        scheme, rest = url.split("://", 1)
+        host, sep, port = rest.partition(":")
+    else:
+        scheme = "http"
+        host, _, port = url.partition(":")
+        sep, port = ":", port or "11434"
+    if host in ("", "0.0.0.0"):
+        host = "127.0.0.1"
+    return f"{scheme}://{host}{sep}{port}"
+
+
+# --- Ollama models ---
+# Same OLLAMA_HOST variable Ollama and rag_webapp/server.py read (default: local).
+OLLAMA_BASE_URL = ollama_base_url(os.environ.get("OLLAMA_HOST"))
 GEN_MODEL = "scb10x/typhoon2.5-qwen3-4b"     # generation + query rewriting + eval-question generation
 
 # --- Dense retriever ---
@@ -70,4 +89,13 @@ METRICS_TOP_K = 20
 # causes severe slowdown (measured: ~100s/question instead of ~10s) even
 # without an outright OOM. Bulk corpus-embedding scripts (build_chunk_embeddings.py
 # etc.) still default to "cuda" since that workload genuinely needs it.
-RETRIEVAL_DEVICE = "cpu"
+# RAG_RETRIEVAL_DEVICE=cuda on a server whose GPU isn't shared with the LLM.
+RETRIEVAL_DEVICE = os.environ.get("RAG_RETRIEVAL_DEVICE", "cpu")
+
+# Query encoder + reranker on a GPU endpoint (RunPod Serverless running
+# rag_pipeline/worker/) instead of in-process: set RAG_MODEL_ENDPOINT to the
+# endpoint's base URL (https://api.runpod.ai/v2/<endpoint id>) and
+# RUNPOD_API_KEY. The index itself always stays local. Unset = load locally.
+MODEL_ENDPOINT = os.environ.get("RAG_MODEL_ENDPOINT", "").strip()
+RUNPOD_API_KEY = os.environ.get("RUNPOD_API_KEY", "").strip()
+MODEL_ENDPOINT_TIMEOUT = int(os.environ.get("RAG_MODEL_ENDPOINT_TIMEOUT", "300"))  # covers a cold start

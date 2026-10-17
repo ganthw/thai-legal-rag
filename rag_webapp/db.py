@@ -9,12 +9,14 @@ connection across threads. Passwords are stored as salted PBKDF2-SHA256.
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import sqlite3
 import time
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent / "data" / "app.db"
+# RAG_DB_PATH puts it elsewhere, e.g. on a server's persistent volume.
+DB_PATH = Path(os.environ.get("RAG_DB_PATH") or Path(__file__).resolve().parent / "data" / "app.db")
 
 SESSION_TTL_SEC = 30 * 24 * 3600
 PBKDF2_ITERATIONS = 200_000
@@ -104,6 +106,11 @@ class Store:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         return _Closing(conn)
+
+    def ping(self):
+        """Raises if the database can't be opened or read (used by /api/health)."""
+        with self._connect() as conn:
+            conn.execute("SELECT COUNT(*) FROM users").fetchone()
 
     # ---- accounts / sessions ----
 

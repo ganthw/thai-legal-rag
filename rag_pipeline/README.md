@@ -39,3 +39,28 @@ python src/retrieval/merge_chunk_embeddings.py bge-m3-nitibench
 # Doc-level sparse matrix (~25 min GPU)
 python src/retrieval/build_doc_sparse.py
 ```
+
+## Query encoder + reranker on a GPU endpoint (optional)
+
+By default the query encoder and the reranker load in-process. To run them on
+a RunPod Serverless GPU instead (the webapp server then never imports torch
+and needs ~5-8GB RAM for the index alone), build `worker/` and point the
+server at it:
+
+```
+# from the repo root
+docker build -f rag_pipeline/worker/Dockerfile -t <user>/rag-encoder-worker:1 .
+
+# on the CPU server
+export RAG_MODEL_ENDPOINT=https://api.runpod.ai/v2/<endpoint id>
+export RUNPOD_API_KEY=...
+```
+
+Test the worker locally without RunPod (the SDK serves `/runsync` + `/status`):
+
+```
+cd worker && WORKER_DEVICE=cpu python handler.py --rp_serve_api --rp_api_port 8100
+RAG_MODEL_ENDPOINT=http://localhost:8100 RUNPOD_API_KEY=x python ../rag_webapp/server.py
+```
+
+Unit tests: `python -m unittest discover -s tests -v` (from rag_pipeline/).

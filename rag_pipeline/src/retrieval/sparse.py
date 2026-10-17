@@ -19,8 +19,6 @@ import config  # noqa: E402
 
 import numpy as np  # noqa: E402
 import scipy.sparse as sp  # noqa: E402
-import torch  # noqa: E402
-from huggingface_hub import hf_hub_download  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))  # src, for retrieval.* imports
 from retrieval.year_filter import year_mask  # noqa: E402
@@ -39,6 +37,10 @@ class SparseEncoder:
     second copy of the same weights."""
 
     def __init__(self, hf_name, device, tokenizer=None, backbone=None):
+        # torch is imported only where a model is actually loaded, so
+        # SparseRetriever with a remote encoder doesn't pull it in.
+        import torch
+        from huggingface_hub import hf_hub_download
         from transformers import AutoModel, AutoTokenizer
         self.device = device
         self.tokenizer = tokenizer or AutoTokenizer.from_pretrained(hf_name)
@@ -55,13 +57,14 @@ class SparseEncoder:
                             self.tokenizer.pad_token_id, self.tokenizer.unk_token_id}
         self.vocab_size = self.model.config.vocab_size
 
-    @torch.no_grad()
     def encode(self, texts, max_length):
         """Returns (list of {token_id: weight}, dense CLS vectors normalized)."""
+        import torch
         enc = self.tokenizer(texts, padding=True, truncation=True, max_length=max_length, return_tensors="pt").to(self.device)
-        hidden = self.model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"]).last_hidden_state
-        weights = torch.relu(self.sparse_linear(hidden)).squeeze(-1).float().cpu().numpy()
-        dense = torch.nn.functional.normalize(hidden[:, 0].float(), dim=-1).cpu().numpy()
+        with torch.no_grad():
+            hidden = self.model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"]).last_hidden_state
+            weights = torch.relu(self.sparse_linear(hidden)).squeeze(-1).float().cpu().numpy()
+            dense = torch.nn.functional.normalize(hidden[:, 0].float(), dim=-1).cpu().numpy()
         ids = enc["input_ids"].cpu().numpy()
         out = []
         for row_ids, row_w in zip(ids, weights):
@@ -100,17 +103,22 @@ class SparseRetriever:
     """Doc-level lexical retriever with the same ranked_docids() interface
     hybrid_fusion.py expects from a lexical retriever."""
 
-    def __init__(self, model_key=config.DENSE_MODEL_KEY, device="cpu", chunk_dense=None):
-        sys.path.insert(0, config.EMBEDDING_INDEX_SRC)
-        from models_config import get_model_config
-        hf_name = get_model_config(model_key)["hf_name"]
-        tokenizer = backbone = None
-        if chunk_dense is not None:
-            # Same weights as the dense chunk retriever - reuse its backbone.
-            tokenizer = chunk_dense.model.tokenizer
-            backbone = chunk_dense.model[0].auto_model
-            device = str(chunk_dense.model.device).split(":")[0]
-        self.encoder = SparseEncoder(hf_name, device, tokenizer=tokenizer, backbone=backbone)
+    def __init__(self, model_key=config.DENSE_MODEL_KEY, device="cpu", chunk_dense=None, remote_encoder=None):
+        """remote_encoder: a retrieval.remote_models.RemoteEncoder -- the query's
+        sparse weights come from the GPU endpoint and no model is loaded here."""
+        self.remote_encoder = remote_encoder
+        self.encoder = None
+        if remote_encoder is None:
+            sys.path.insert(0, config.EMBEDDING_INDEX_SRC)
+            from models_config import get_model_config
+            hf_name = get_model_config(model_key)["hf_name"]
+            tokenizer = backbone = None
+            if chunk_dense is not None and chunk_dense.model is not None:
+                # Same weights as the dense chunk retriever - reuse its backbone.
+                tokenizer = chunk_dense.model.tokenizer
+                backbone = chunk_dense.model[0].auto_model
+                device = str(chunk_dense.model.device).split(":")[0]
+            self.encoder = SparseEncoder(hf_name, device, tokenizer=tokenizer, backbone=backbone)
         # Stored transposed (vocab x docs) so a query is one sparse row x CSR product.
         matrix, self.docids = load_csr(os.path.join(doc_sparse_dir(model_key), "doc_sparse.npz"))
         self.doc_matrix_t = matrix.T.tocsr()
@@ -125,8 +133,10 @@ class SparseRetriever:
         return year_mask(self._doc_years, year_range)
 
     def scores(self, query):
-        q, _ = self.encoder.encode([query], QUERY_MAX_TOKENS)
-        q = q[0]
+        if self.remote_encoder is not None:
+            q = self.remote_encoder.sparse(query)
+        else:
+            q = self.encoder.encode([query], QUERY_MAX_TOKENS)[0][0]
         if not q:
             return np.zeros(len(self.docids), dtype=np.float32)
         ids = np.fromiter(q.keys(), dtype=np.int64)

@@ -87,8 +87,13 @@ config.py                    รวม path ไปยัง judgments_json/ แ�
 src/rag_modules.py           ModuleConfig = flag ของแต่ละ module — rag_webapp ใช้ตัวนี้
 src/pipeline.py              retrieve()/generate() spine กลาง
 src/retrieval/               dense.py, chunk_dense.py, sparse.py, hybrid_fusion.py, rerank.py, query_rewrite.py
+                             + remote_models.py (client เรียก query encoder + reranker บน GPU endpoint)
                              + สคริปต์ build: chunk_builder.py, build_chunk_embeddings.py, merge_chunk_embeddings.py, build_doc_sparse.py
 src/generation/              generate_answer.py, prompts.py
+worker/                      RunPod Serverless worker (handler.py + Dockerfile): query encoder (dense+sparse) + reranker บน GPU
+                             — เปิดใช้ด้วย env `RAG_MODEL_ENDPOINT` + `RUNPOD_API_KEY`; index ยังอยู่ local เสมอ
+                             (ทดสอบ 2026-10-17: ผลค้น local vs remote ตรงกัน 100%, ฝั่ง server ไม่ import torch, RAM ~5–8GB)
+tests/test_remote_models.py  RunPod client/polling, encoder cache, worker input validation (13 tests)
 data/                        judgment_chunks.jsonl (535,398 chunks, ตัดตามโครงสร้างคำพิพากษา), docid_index.json — ไม่อยู่ใน git
 embeddings/judgment_chunks_bge-m3-nitibench/   chunk-level embeddings (~5.4GB; ก้อนใหญ่สุดในโฟลเดอร์นี้)
 embeddings/doc_sparse_bge-m3-nitibench/doc_sparse.npz   sparse head ระดับเอกสาร 58MB — ฝั่ง lexical ของ hybrid (แทน BM25)
@@ -144,10 +149,14 @@ tests/test_accounts_chat.py  บัญชี/session, History ต่อบัญ
 รองรับมือถือ (เมนู ☰), ธีมมืด (สีเป็น CSS variables `--c-*` ใน `<style>` สลับด้วย `html.dark`)
 
 รันด้วย `python server.py` แล้วเปิด `http://127.0.0.1:8000/` — **ต้องมี `ollama serve` รันอยู่**
+ตั้งค่าผ่าน env ได้ (2026-10-14): `RAG_HOST`, `RAG_PORT`, `OLLAMA_HOST`, `OLLAMA_NUM_CTX` (default 16384 —
+ทุก call ส่ง num_ctx เท่ากัน ไม่งั้น Ollama reload โมเดล; ถ้าไม่ตั้ง Ollama ใช้ 4K แล้วตัด prompt ทิ้งเงียบ ๆ)
++ (2026-10-17) `RAG_DB_PATH`, `RAG_RETRIEVAL_DEVICE` (cpu|cuda), `RAG_MODEL_ENDPOINT`/`RUNPOD_API_KEY` (ย้าย encoder+reranker
+ไป GPU endpoint; ปลุก endpoint เบื้องหลังตอนล็อกอิน/เปิดหน้า) — `GET /api/health` (public) = สถานะ db/index/llm, 200 หรือ 503
 สถานะ: การ์ดทั้ง 4 ใช้งานได้ (LIVE) แล้ว แต่ผู้ใช้ขอพักงานนี้ไว้เมื่อ 2026-08-20
 
 **ก่อน deploy ใช้จริง**: รัน `python -m unittest discover -s tests -v` จากในโฟลเดอร์นี้ก่อนเสมอ
-(84 tests, <1 วินาที, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
+(97 tests, <1 วินาที, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
 stripping, sub-query truncation, case_number dedup, error→HTTP-status mapping) แล้วต่อด้วย manual
 smoke test กับ Ollama จริง: ยิงทั้ง 4 การ์ดด้วยคำถามจริง, เช็ค Thai encoding บน browser, ลองยิง
 Advanced/Modular RAG พร้อมกันหลาย request ดู GPU/CPU contention, และตรวจว่า error message

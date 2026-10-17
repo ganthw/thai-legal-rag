@@ -18,7 +18,6 @@ from models_config import get_model_config  # noqa: E402
 
 import faiss  # noqa: E402
 import numpy as np  # noqa: E402
-from sentence_transformers import SentenceTransformer  # noqa: E402
 
 from common.io_utils import load_jsonl  # noqa: E402
 from retrieval.year_filter import normalize_year_range, year_mask  # noqa: E402
@@ -27,7 +26,9 @@ MAX_FETCH_K = 2000
 
 
 class ChunkDenseRetriever:
-    def __init__(self, model_key, device="cuda", load_embeddings=False):
+    def __init__(self, model_key, device="cuda", load_embeddings=False, remote_encoder=None):
+        """remote_encoder: a retrieval.remote_models.RemoteEncoder -- queries are
+        encoded by the GPU endpoint and the model is never loaded here."""
         self.model_key = model_key
         self.cfg = get_model_config(model_key)
         model_dir = os.path.join(config.CHUNK_EMB_ROOT, f"{config.CHUNK_INDEX_TAG}_{model_key}")
@@ -35,7 +36,12 @@ class ChunkDenseRetriever:
         self.meta = load_jsonl(os.path.join(model_dir, "meta.jsonl"))
         with open(os.path.join(model_dir, "docid_to_rows.json"), encoding="utf-8") as f:
             self.docid_to_rows = json.load(f)
-        self.model = SentenceTransformer(self.cfg["hf_name"], device=device)
+        self.remote_encoder = remote_encoder
+        self.model = None
+        if remote_encoder is None:
+            # Imported here so remote-encoder mode never loads torch (~0.5GB RAM).
+            from sentence_transformers import SentenceTransformer
+            self.model = SentenceTransformer(self.cfg["hf_name"], device=device)
         # Only needed by hybrid_fusion.py's doc-restricted lookup (Level 3+) -
         # skip loading this multi-hundred-MB array for plain Level 2 usage.
         self.embeddings = None
@@ -84,6 +90,8 @@ class ChunkDenseRetriever:
                 "chunk_type": m["chunk_type"], "section": m.get("section")}
 
     def encode_query(self, query):
+        if self.remote_encoder is not None:
+            return self.remote_encoder.dense(self.cfg["query_prefix"] + query)
         return self.model.encode(
             [self.cfg["query_prefix"] + query],
             normalize_embeddings=True,
@@ -91,6 +99,8 @@ class ChunkDenseRetriever:
         ).astype("float32")
 
     def unload(self):
+        if self.model is None:
+            return
         import torch
         del self.model
         torch.cuda.empty_cache()

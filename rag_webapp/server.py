@@ -23,11 +23,13 @@ Minimal local dev server for the CBR-Chatbot webui.
   {"top_k": 1-10, "year_from": int, "year_to": int} -- how many cases go to
   the LLM (default: each card's own) and a Buddhist-era range of decision
   years, applied inside retrieval (see rag_pipeline/src/retrieval/year_filter.py).
+- GET /api/health (public) reports db / index / llm status: 200 when all
+  three are fine, else 503. It never loads the retrieval models itself.
 - GET /api/case/<docid> returns one judgment's full record (headnote, law,
   long_text) from judgments_json/ for the case viewer behind the sources list.
 - Accounts (db.py, SQLite at data/app.db): /api/auth/{register,login,logout,me}
   with an HttpOnly session cookie. Every other /api/* route except
-  /api/models needs a login. Each account has its own comparison history
+  /api/models and /api/health needs a login. Each account has its own comparison history
   (/api/history) and chats (/api/chats).
 - The chat page (chat.py): POST /api/chats/<id>/messages streams NDJSON
   events user_message -> route -> retrieval? -> token... -> done, where an
@@ -39,9 +41,21 @@ Run with:
 
 Then open http://127.0.0.1:8000/ in a browser. Requires `ollama serve`
 to be running (or the Ollama desktop app) on the default port 11434.
+
+Environment variables (all optional):
+    RAG_HOST        bind address            (default 127.0.0.1)
+    RAG_PORT        port                    (default 8000)
+    OLLAMA_HOST     Ollama server           (default http://127.0.0.1:11434)
+    OLLAMA_NUM_CTX  context window, tokens  (default 16384)
+    RAG_DB_PATH     SQLite file             (default data/app.db)
+    RAG_RETRIEVAL_DEVICE  cpu | cuda        (default cpu; read by rag_pipeline/config.py)
+    RAG_MODEL_ENDPOINT, RUNPOD_API_KEY      query encoder + reranker on a RunPod
+                    Serverless endpoint (rag_pipeline/worker/) instead of in-process;
+                    it's woken up in the background on login / page load
 """
 
 import json
+import os
 import re
 import sys
 import threading
@@ -54,8 +68,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-OLLAMA_HOST = "http://127.0.0.1:11434"
-PORT = 8000
 
 # Reuse rag_pipeline's retrieval + prompt code (sibling project) instead of
 # duplicating the naive-RAG dense retriever here. config.py lives at the
@@ -63,6 +75,16 @@ PORT = 8000
 RAG_PIPELINE_ROOT = ROOT.parent / "rag_pipeline"
 sys.path.insert(0, str(RAG_PIPELINE_ROOT))
 sys.path.insert(0, str(RAG_PIPELINE_ROOT / "src"))
+
+from config import ollama_base_url  # noqa: E402  (rag_pipeline/config.py)
+
+# Deployment settings come from the environment (defaults = local dev).
+HOST = os.environ.get("RAG_HOST", "127.0.0.1")
+PORT = int(os.environ.get("RAG_PORT", "8000"))
+OLLAMA_HOST = ollama_base_url(os.environ.get("OLLAMA_HOST"))
+# Ollama's own default context is 4K on GPUs under 24GB and it silently drops
+# the start of longer prompts; 10 chunks + chat history run ~9K tokens.
+NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "16384"))
 
 import chat as chat_mod  # noqa: E402  (needs rag_pipeline/src on sys.path)
 import db  # noqa: E402
@@ -95,7 +117,9 @@ def get_store():
 # defaults -- without them typhoon (a Qwen3-based thinking model) sometimes
 # burns a long time on hidden reasoning or, rarely, runs away repeating
 # itself until it exhausts the context window.
-GEN_OPTIONS = {"temperature": 0.2, "num_predict": 768}
+# Every call uses the same num_ctx: Ollama reloads the model when it changes.
+GEN_OPTIONS = {"temperature": 0.2, "num_predict": 768, "num_ctx": NUM_CTX}
+JSON_OPTIONS = {"temperature": 0.2, "num_predict": 300, "num_ctx": NUM_CTX}
 GEN_EXTRA = {"think": False, "keep_alive": "30m"}
 
 
@@ -120,7 +144,7 @@ def ollama_generate_json(model, prompt, retries=2, timeout=120):
         result = ollama_request(
             "/api/generate",
             {"model": model, "prompt": prompt, "stream": False, "format": "json",
-             "options": {"temperature": 0.2, "num_predict": 300}, **GEN_EXTRA},
+             "options": JSON_OPTIONS, **GEN_EXTRA},
             timeout=timeout,
         )
         text = result.get("response", "")
@@ -280,6 +304,40 @@ class RetrievalModels:
         self.reranker = None
         self.winner = None
         self._load_error = None
+        self.remote_encoder = None
+        self._last_warmup = 0.0
+        self._remote_client = self._make_remote_client()
+
+    @staticmethod
+    def _make_remote_client():
+        """RunPodClient when RAG_MODEL_ENDPOINT is set: the query encoder and the
+        reranker then run on that GPU endpoint and only the index loads here."""
+        import config as rag_pipeline_config  # rag_pipeline/config.py
+        if not rag_pipeline_config.MODEL_ENDPOINT:
+            return None
+        from retrieval.remote_models import RunPodClient
+        return RunPodClient(rag_pipeline_config.MODEL_ENDPOINT, rag_pipeline_config.RUNPOD_API_KEY,
+                            timeout=rag_pipeline_config.MODEL_ENDPOINT_TIMEOUT)
+
+    @property
+    def remote(self):
+        return self._remote_client is not None
+
+    def warmup_async(self, min_interval=60):
+        """Wake the GPU endpoint in the background (a cold start takes a while),
+        so it's ready by the time the user has typed a question. No-op for local
+        models; at most one ping per min_interval seconds."""
+        if not self.remote or time.time() - self._last_warmup < min_interval:
+            return
+        self._last_warmup = time.time()
+
+        def ping():
+            try:
+                self._remote_client.run({"op": "warmup"})
+            except Exception as e:  # noqa: BLE001 -- best effort; the real request reports errors
+                print(f"[retrieval-models] warmup failed: {e}")
+
+        threading.Thread(target=ping, daemon=True).start()
 
     def ensure_chunk_dense(self):
         if self.chunk_dense is not None or self._load_error is not None:
@@ -295,8 +353,12 @@ class RetrievalModels:
                 print(f"[retrieval-models] loading chunk dense retriever '{model_key}'...")
                 t0 = time.time()
                 # embeddings are needed by hybrid fusion's per-doc lookup (Advanced/Modular)
+                if self.remote:
+                    from retrieval.remote_models import RemoteEncoder
+                    self.remote_encoder = RemoteEncoder(self._remote_client)
+                    print(f"[retrieval-models] query encoder + reranker: {rag_pipeline_config.MODEL_ENDPOINT}")
                 self.chunk_dense = ChunkDenseRetriever(model_key, device=rag_pipeline_config.RETRIEVAL_DEVICE,
-                                                       load_embeddings=True)
+                                                       load_embeddings=True, remote_encoder=self.remote_encoder)
                 self.winner = model_key
                 print(f"[retrieval-models] chunk index ready in {time.time() - t0:.1f}s")
             except Exception as e:  # noqa: BLE001 -- surfaced to callers, not swallowed
@@ -313,15 +375,20 @@ class RetrievalModels:
             try:
                 import config as rag_pipeline_config  # rag_pipeline/config.py
                 from retrieval.sparse import SparseRetriever
-                from retrieval.rerank import Reranker
 
                 t0 = time.time()
                 # bge-m3-nitibench's sparse head replaced BM25 (2026-10-08): it reuses
                 # the chunk encoder's backbone, so only the doc matrix is new to load.
                 print("[retrieval-models] loading sparse lexical index...")
-                sparse = SparseRetriever(rag_pipeline_config.DENSE_MODEL_KEY, chunk_dense=self.chunk_dense)
-                print(f"[retrieval-models] loading reranker ({rag_pipeline_config.RERANKER_MODEL})...")
-                self.reranker = Reranker(device=rag_pipeline_config.RETRIEVAL_DEVICE)
+                sparse = SparseRetriever(rag_pipeline_config.DENSE_MODEL_KEY, chunk_dense=self.chunk_dense,
+                                         remote_encoder=self.remote_encoder)
+                if self.remote:
+                    from retrieval.remote_models import RemoteReranker
+                    self.reranker = RemoteReranker(self._remote_client)
+                else:
+                    from retrieval.rerank import Reranker
+                    print(f"[retrieval-models] loading reranker ({rag_pipeline_config.RERANKER_MODEL})...")
+                    self.reranker = Reranker(device=rag_pipeline_config.RETRIEVAL_DEVICE)
                 self.sparse = sparse
                 print(f"[retrieval-models] sparse + reranker ready in {time.time() - t0:.1f}s")
             except Exception as e:  # noqa: BLE001 -- surfaced to callers, not swallowed
@@ -523,6 +590,57 @@ class CaseStore:
 case_store = CaseStore()
 
 
+def index_files():
+    """Index/data files retrieval and the case viewer need -> exists?"""
+    import config as cfg  # rag_pipeline/config.py
+    model_dir = f"{cfg.CHUNK_INDEX_TAG}_{cfg.DENSE_MODEL_KEY}"
+    return {
+        "chunks": os.path.isfile(cfg.CHUNKS_PATH),
+        "docid_index": os.path.isfile(cfg.DOCID_INDEX_PATH),
+        "chunk_embeddings": os.path.isdir(os.path.join(cfg.CHUNK_EMB_ROOT, model_dir)),
+        "doc_sparse": os.path.isfile(os.path.join(cfg.CHUNK_EMB_ROOT, f"doc_sparse_{cfg.DENSE_MODEL_KEY}",
+                                                  "doc_sparse.npz")),
+        "judgments_index": os.path.isfile(cfg.JUDGMENTS_INDEX_CSV),
+    }
+
+
+def health_report():
+    """(ok, report) for /api/health: database, retrieval index, LLM. Cheap --
+    it never loads the retrieval models (that takes ~1 min); `loaded` says
+    whether a request has loaded them yet."""
+    import config as cfg  # rag_pipeline/config.py
+    report = {}
+
+    try:
+        get_store().ping()
+        report["db"] = {"ok": True}
+    except Exception as e:  # noqa: BLE001 -- reported, not raised
+        report["db"] = {"ok": False, "error": str(e)}
+
+    files = index_files()
+    rm = retrieval_models
+    index = {"ok": all(files.values()) and rm._load_error is None, "files": files,
+             "loaded": {"chunk_dense": rm.chunk_dense is not None, "sparse": rm.sparse is not None,
+                        "reranker": rm.reranker is not None},
+             "device": cfg.RETRIEVAL_DEVICE, "model_endpoint": cfg.MODEL_ENDPOINT or None}
+    if rm._load_error:
+        index["error"] = rm._load_error
+    report["index"] = index
+
+    try:
+        # The model is picked per request in the UI, so any chat model will do.
+        names = [m["name"] for m in ollama_request("/api/tags", timeout=5).get("models", [])
+                 if "embed" not in m["name"].lower()]
+        report["llm"] = {"ok": bool(names), "host": OLLAMA_HOST, "models": names, "num_ctx": NUM_CTX}
+        if not names:
+            report["llm"]["error"] = "no chat model pulled"
+    except Exception as e:  # noqa: BLE001 -- reported, not raised
+        report["llm"] = {"ok": False, "host": OLLAMA_HOST, "error": str(e)}
+
+    ok = all(part["ok"] for part in report.values())
+    return ok, report
+
+
 class Handler(BaseHTTPRequestHandler):
     # Quiet the default per-request stderr logging noise a bit.
     def log_message(self, fmt, *args):
@@ -605,6 +723,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_file("index.html", "text/html; charset=utf-8")
         elif path in STATIC_FILES:
             self._send_file(*STATIC_FILES[path])
+        elif path == "/api/health":
+            # Public, for uptime checks: 200 when db + index + LLM are all fine, else 503.
+            ok, report = health_report()
+            self._send_json({"ok": ok, **report}, status=200 if ok else 503)
         elif path == "/api/models":
             # Public: the status lights poll it before anyone has logged in.
             try:
@@ -623,6 +745,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/auth/me":
             user = self._require_user()
             if user:
+                retrieval_models.warmup_async()  # page opened with a live session
                 self._send_json({"user": user})
         elif not path.startswith("/api/"):
             self.send_error(404, "Not found")
@@ -772,6 +895,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"}, status=401)
                 return
         token = store.create_session(user["id"])
+        retrieval_models.warmup_async()
         self._send_json({"user": user}, headers=self._session_cookie(token, db.SESSION_TTL_SEC))
 
     # ---- comparison history ----
@@ -1047,9 +1171,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print(f"Serving {ROOT / 'index.html'} at http://127.0.0.1:{PORT}/")
-    print(f"Proxying Ollama at {OLLAMA_HOST} (make sure `ollama serve` is running)")
+    if retrieval_models.remote:
+        # Index-only loading (no models) -- do it now so the first search doesn't wait.
+        threading.Thread(target=retrieval_models.ensure_loaded, daemon=True).start()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"Serving {ROOT / 'index.html'} at http://{HOST}:{PORT}/")
+    print(f"Proxying Ollama at {OLLAMA_HOST}, num_ctx={NUM_CTX} (make sure `ollama serve` is running)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
