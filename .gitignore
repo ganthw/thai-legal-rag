@@ -15,6 +15,12 @@
 # Real user accounts and chats -- never commit
 /rag_webapp/data/
 
+# Secrets / per-machine settings (API keys etc.) -- never commit; a
+# .env.example with placeholder values is fine
+.env
+.env.*
+!.env.example
+
 # Python / tooling junk
 __pycache__/
 *.py[cod]
