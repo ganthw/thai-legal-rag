@@ -1,6 +1,8 @@
 """
 SQLite storage for the webui: accounts + login sessions, each account's
-comparison-run history (the comparison dashboard) and chats (the chat page).
+comparison-run history (the comparison dashboard) and chats (the chat page),
+plus one row per LLM call (llm_usage: who, which feature, tokens, time) for a
+future admin view of users and token usage.
 
 One file (data/app.db), stdlib only. Every call opens its own short-lived
 connection, which keeps it safe under ThreadingHTTPServer without sharing a
@@ -66,6 +68,17 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chat_messages_chat ON chat_messages(chat_id, id);
+CREATE TABLE IF NOT EXISTS llm_usage (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at REAL NOT NULL,
+    source TEXT NOT NULL,
+    model TEXT,
+    prompt_tokens INTEGER NOT NULL,
+    completion_tokens INTEGER NOT NULL,
+    elapsed_sec REAL
+);
+CREATE INDEX IF NOT EXISTS llm_usage_created ON llm_usage(created_at);
 """
 
 
@@ -244,6 +257,31 @@ class Store:
                                "VALUES (?, ?, ?, ?, ?)", (chat_id, role, content, _dumps(meta), now))
             conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
             return {"id": cur.lastrowid, "role": role, "content": content, "meta": meta, "created_at": now}
+
+    # ---- usage stats ----
+
+    def record_llm_usage(self, user_id, source, model, prompt_tokens, completion_tokens, elapsed_sec=None):
+        with self._connect() as conn:
+            conn.execute("INSERT INTO llm_usage (user_id, created_at, source, model, prompt_tokens, "
+                         "completion_tokens, elapsed_sec) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                         (user_id, time.time(), source, model, int(prompt_tokens or 0),
+                          int(completion_tokens or 0), elapsed_sec))
+
+    def usage_summary(self, since=0.0):
+        """Totals since a time (seconds): registered users, users who called
+        the LLM, calls and tokens -- overall and per source."""
+        with self._connect() as conn:
+            users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            total = conn.execute("SELECT COUNT(DISTINCT user_id), COUNT(*), COALESCE(SUM(prompt_tokens), 0), "
+                                 "COALESCE(SUM(completion_tokens), 0) FROM llm_usage WHERE created_at >= ?",
+                                 (since,)).fetchone()
+            rows = conn.execute("SELECT source, COUNT(*), SUM(prompt_tokens), SUM(completion_tokens) "
+                                "FROM llm_usage WHERE created_at >= ? GROUP BY source ORDER BY source",
+                                (since,)).fetchall()
+        return {"users": users, "active_users": total[0], "calls": total[1], "prompt_tokens": total[2],
+                "completion_tokens": total[3],
+                "by_source": {r[0]: {"calls": r[1], "prompt_tokens": r[2], "completion_tokens": r[3]}
+                              for r in rows}}
 
 
 class _Closing:

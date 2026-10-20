@@ -17,13 +17,12 @@ rag_pipeline/                       โปรเจกต์ 2: RAG pipeline ก
                                     4 แบบสด ๆ ผ่าน Ollama (reuse retrieval code
                                     ของ rag_pipeline)
 
-rag_production_bundle/              สำเนาสำหรับ deploy: embedding_index/ + rag_pipeline/
-                                    + rag_webapp/ (เฉพาะที่ server ใช้) + hf_cache/
-                                    + judgments_json/ รายคดี (หน้าดูคดีเต็ม) — sync ล่าสุด 2026-10-13
+(rag_production_bundle/ ถูกลบแล้ว 2026-10-20 — สำเนา stale ของ embeddings/judgments/hf_cache;
+ ตอน deploy ให้ sync จากโฟลเดอร์ตัวจริงโดยตรง)
 ```
 
 **เปลี่ยนชื่อโฟลเดอร์ 2026-10-07**: `embedding_project/` → `embedding_index/`,
-`rag_chatbot_webui/` → `rag_webapp/` (ทั้งระดับบนและใน bundle; ตัวแปรใน config เป็น
+`rag_chatbot_webui/` → `rag_webapp/` (ตัวแปรใน config เป็น
 `EMBEDDING_INDEX_DIR`/`EMBEDDING_INDEX_SRC`)
 
 ลำดับเวลาโดยประมาณ: `embedding_project` (ปลาย ก.ค. 2026) → `rag_eval` (ต้น–กลาง ส.ค.) →
@@ -90,10 +89,11 @@ src/retrieval/               dense.py, chunk_dense.py, sparse.py, hybrid_fusion.
                              + remote_models.py (client เรียก query encoder + reranker บน GPU endpoint)
                              + สคริปต์ build: chunk_builder.py, build_chunk_embeddings.py, merge_chunk_embeddings.py, build_doc_sparse.py
 src/generation/              generate_answer.py, prompts.py
-worker/                      RunPod Serverless worker (handler.py + Dockerfile): query encoder (dense+sparse) + reranker บน GPU
-                             — เปิดใช้ด้วย env `RAG_MODEL_ENDPOINT` + `RUNPOD_API_KEY`; index ยังอยู่ local เสมอ
+worker/                      RunPod Serverless worker ตัวเดียวรวม 3 อย่าง (handler.py + llm.py + Dockerfile):
+                             query encoder (dense+sparse) + reranker + LLM (vLLM 0.31, streaming) — cold start ครั้งเดียว
+                             — เปิดใช้ด้วย env `RAG_MODEL_ENDPOINT` + `RUNPOD_API_KEY` (+ `RAG_LLM_BACKEND=runpod`); index ยังอยู่ local เสมอ
                              (ทดสอบ 2026-10-17: ผลค้น local vs remote ตรงกัน 100%, ฝั่ง server ไม่ import torch, RAM ~5–8GB)
-tests/test_remote_models.py  RunPod client/polling, encoder cache, worker input validation (13 tests)
+tests/test_remote_models.py  RunPod client/polling/streaming/cancel, encoder cache, worker input validation (28 tests)
 data/                        judgment_chunks.jsonl (535,398 chunks, ตัดตามโครงสร้างคำพิพากษา), docid_index.json — ไม่อยู่ใน git
 embeddings/judgment_chunks_bge-m3-nitibench/   chunk-level embeddings (~5.4GB; ก้อนใหญ่สุดในโฟลเดอร์นี้)
 embeddings/doc_sparse_bge-m3-nitibench/doc_sparse.npz   sparse head ระดับเอกสาร 58MB — ฝั่ง lexical ของ hybrid (แทน BM25)
@@ -102,8 +102,23 @@ embeddings/doc_sparse_bge-m3-nitibench/doc_sparse.npz   sparse head ระดั
 **ผลสรุปที่เคยวัดไว้ (ไฟล์ผลลบแล้ว เหลือแค่ข้อสรุป)**: rerank ให้ retrieval ดีขึ้นสุด; query rewriting ไม่ช่วย retrieval แต่คำตอบดีสุด;
 sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64→.73)
 
-**ต้องมี Ollama รันอยู่ก่อน** (`ollama serve`, models: `scb10x/typhoon2.5-qwen3-4b` สำหรับ
-generation / query rewrite) — ไม่งั้น webapp จะ connection refused
+**LLM มี 2 backend** (`RAG_LLM_BACKEND`): `ollama` (default, local — ต้อง `ollama serve` +
+`scb10x/typhoon2.5-qwen3-4b`) หรือ `runpod` (vLLM ใน worker ข้างล่าง)
+
+### RunPod deploy (2026-10-20)
+
+- **Image**: `<dockerhub-user>/thai-legal-rag-worker:1` (Docker Hub, public; digest `sha256:47f1087a…`)
+  — base `vllm/vllm-openai:v0.31.0` (CUDA 13 → endpoint ต้อง minCuda 13.0); encoder+reranker bake อยู่ใน image,
+  **LLM ไม่อยู่ใน image** — เลือกด้วย env `LLM_MODEL` + ช่อง **Model** ของ endpoint (RunPod model cache, ตั้งใน console เท่านั้น)
+  — Dockerfile: runpod==1.10.0 (1.11+ ชน fastapi ของ vLLM), sentence-transformers ลงแบบ `--no-deps`
+  (ไม่งั้น pip ดาวน์เกรด NCCL ของ vLLM), build fail ถ้า `pip check` แย่กว่า base image
+- **Endpoint** `embed-rerank-typhoon4b` = `k0jjrbvbbg4vxw` (`https://api.runpod.ai/v2/k0jjrbvbbg4vxw`):
+  LLM `typhoon-ai/typhoon2.5-qwen3-4b`, GPU pool AMPERE_24 ($0.69/ชม.) + ADA_24 สำรอง, workers 0/1, idle 30 นาที, FlashBoot
+  — `LLM_GPU_MEMORY_UTILIZATION=0.70` (0.85 พังบนการ์ด 24GB: encoder+reranker กินก่อน ~4.7GB)
+  — ทดสอบแล้ว: encode 0.4 วิ, generate ~40 token/วิ; cold start ครั้งแรก ~4 นาที (pull image) + โหลด/compile LLM ~2.5 นาที
+  — เปลี่ยน env/Model แล้ว worker เก่า (`isStale`) ยังรับ job ต่อ → ตั้ง max workers 0 แล้วกลับเป็น 1 เพื่อบังคับเปลี่ยน
+- **ตั้งค่า server**: `.env` ที่ root (git-ignore; template = `.env.example`) — `server.py` อ่านเองตอนเริ่ม
+- สิ่งที่ยังไม่ได้ทดสอบกับ endpoint จริง: streaming ผ่าน `GET /stream`, `/health`, การ์ดทั้ง 4 จาก server.py (รอ API key ใหม่)
 
 ## ผลทดลองโมเดลใหญ่บน Colab (ลบไฟล์ผลแล้ว 2026-10-13)
 
@@ -142,6 +157,7 @@ tests/test_server.py  unit tests (mock Ollama, ไม่ต้องมี GPU/e
                         retry, query decomposition, dedup, streaming, filters, error→HTTP-status mapping
 tests/test_accounts_chat.py  บัญชี/session, History ต่อบัญชี, router + โมดูลแชท, chat streaming + การบันทึก
                         (ใช้ฐานข้อมูลชั่วคราวเสมอ ไม่แตะ data/app.db)
+tests/test_llm_backend.py  backend ollama/runpod, การบันทึก llm_usage, /api/warmup, ตัวอ่าน .env
 ```
 
 หน้าเว็บ (index.html, เพิ่ม 2026-10-12): streaming + ปุ่ม STOP, ดูคดีเต็ม, History (ต่อบัญชี)/Filters (แยกค่าหน้าเทียบกับแชท),
@@ -153,10 +169,12 @@ tests/test_accounts_chat.py  บัญชี/session, History ต่อบัญ
 ทุก call ส่ง num_ctx เท่ากัน ไม่งั้น Ollama reload โมเดล; ถ้าไม่ตั้ง Ollama ใช้ 4K แล้วตัด prompt ทิ้งเงียบ ๆ)
 + (2026-10-17) `RAG_DB_PATH`, `RAG_RETRIEVAL_DEVICE` (cpu|cuda), `RAG_MODEL_ENDPOINT`/`RUNPOD_API_KEY` (ย้าย encoder+reranker
 ไป GPU endpoint; ปลุก endpoint เบื้องหลังตอนล็อกอิน/เปิดหน้า) — `GET /api/health` (public) = สถานะ db/index/llm, 200 หรือ 503
++ (2026-10-20) `RAG_LLM_BACKEND` (ollama|runpod), `RAG_LLM_MODEL`; ทุก env อ่านจาก `.env` ที่ root ได้ (env จริงชนะ);
+POST /api/warmup + หน้าเว็บส่ง warmup ทุก 5 นาทีขณะแท็บเปิดและผู้ใช้ active (≤30 นาที); ทุก LLM call บันทึกลงตาราง `llm_usage`
 สถานะ: การ์ดทั้ง 4 ใช้งานได้ (LIVE) แล้ว แต่ผู้ใช้ขอพักงานนี้ไว้เมื่อ 2026-08-20
 
 **ก่อน deploy ใช้จริง**: รัน `python -m unittest discover -s tests -v` จากในโฟลเดอร์นี้ก่อนเสมอ
-(97 tests, <1 วินาที, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
+(113 tests, ~2 วินาที, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
 stripping, sub-query truncation, case_number dedup, error→HTTP-status mapping) แล้วต่อด้วย manual
 smoke test กับ Ollama จริง: ยิงทั้ง 4 การ์ดด้วยคำถามจริง, เช็ค Thai encoding บน browser, ลองยิง
 Advanced/Modular RAG พร้อมกันหลาย request ดู GPU/CPU contention, และตรวจว่า error message
@@ -172,7 +190,7 @@ Advanced/Modular RAG พร้อมกันหลาย request ดู GPU/CPU
 
 repo เดียวที่โฟลเดอร์บนสุด (branch `main`) — first commit = สถานะ ณ 2026-10-13 ไม่เก็บประวัติก่อนหน้า
 track แค่ `embedding_index/`, `rag_pipeline/`, `rag_webapp/` + `CLAUDE.md` (allowlist ใน `.gitignore`) — ไม่ track:
-`judgments_json/`, `rag_production_bundle/`, ข้อมูลใหญ่ที่สร้างใหม่ได้ (`*/data/`, `rag_pipeline/embeddings/`),
+`judgments_json/`, ข้อมูลใหญ่ที่สร้างใหม่ได้ (`*/data/`, `rag_pipeline/embeddings/`),
 `rag_webapp/data/app.db` (ข้อมูลผู้ใช้จริง — ห้าม commit เด็ดขาด)
 
 ## ข้อควรรู้ก่อนแก้ไข/รันโค้ดในโปรเจกต์นี้

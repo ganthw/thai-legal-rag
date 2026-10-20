@@ -40,21 +40,32 @@ python src/retrieval/merge_chunk_embeddings.py bge-m3-nitibench
 python src/retrieval/build_doc_sparse.py
 ```
 
-## Query encoder + reranker on a GPU endpoint (optional)
+## Encoder + reranker + LLM on one GPU endpoint (optional)
 
-By default the query encoder and the reranker load in-process. To run them on
-a RunPod Serverless GPU instead (the webapp server then never imports torch
-and needs ~5-8GB RAM for the index alone), build `worker/` and point the
-server at it:
+By default the query encoder and the reranker load in-process and the webapp
+generates through local Ollama. To run all three on one RunPod Serverless GPU
+worker instead (one cold start; the webapp server then never imports torch and
+needs ~5-8GB RAM for the index alone), build `worker/` and point the server at it:
 
 ```
 # from the repo root
-docker build -f rag_pipeline/worker/Dockerfile -t <user>/rag-encoder-worker:1 .
+docker build -f rag_pipeline/worker/Dockerfile -t <user>/thai-legal-rag-worker:<tag> .
 
-# on the CPU server
+# endpoint env: LLM_MODEL=typhoon-ai/typhoon2.5-qwen3-4b (+ optional
+# LLM_MAX_MODEL_LEN, LLM_GPU_MEMORY_UTILIZATION (default 0.70 -- the encoder +
+# reranker hold ~4.7GB first), LLM_QUANTIZATION=fp8), and the
+# endpoint's Model field set to the same Hugging Face id (RunPod's model cache)
+# GPU: the 4B model (~8GB BF16) + encoders (~3GB) fit a 24GB card; the endpoint
+# uses RunPod's AMPERE_24 pool (L4 / A5000 / 3090) with ADA_24 (4090) as fallback,
+# min CUDA 13.0 (the vLLM 0.31 base image)
+
+# on the CPU server (or put these in the repo-root .env, see .env.example)
 export RAG_MODEL_ENDPOINT=https://api.runpod.ai/v2/<endpoint id>
 export RUNPOD_API_KEY=...
+export RAG_LLM_BACKEND=runpod    # generate on the worker too (default: ollama)
 ```
+
+Without `LLM_MODEL` the worker is encoder + reranker only.
 
 Test the worker locally without RunPod (the SDK serves `/runsync` + `/status`):
 

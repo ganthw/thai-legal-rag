@@ -1,7 +1,8 @@
-# Only the three code projects (+ project docs) are tracked; everything else
-# at the top level (judgments_json/, rag_production_bundle/, .claude/) stays out.
+# Only the three code projects (+ project docs and .env.example) are tracked;
+# everything else at the top level (judgments_json/, .env, .claude/) stays out.
 /*
 !/.gitignore
+!/.env.example
 !/CLAUDE.md
 !/embedding_index/
 !/rag_pipeline/

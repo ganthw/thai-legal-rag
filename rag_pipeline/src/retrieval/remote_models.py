@@ -9,7 +9,8 @@ texts to rerank) per call and returns a vector or a list of scores.
 
 RemoteEncoder and RemoteReranker have the same methods the local classes
 expose to the retrievers (ChunkDenseRetriever.encode_query, SparseEncoder's
-query output, Reranker.score), so nothing above them changes.
+query output, Reranker.score), so nothing above them changes. RemoteLLM is
+the generation side of the same worker (when it runs with LLM_MODEL set).
 """
 import json
 import threading
@@ -21,6 +22,8 @@ from collections import OrderedDict
 import numpy as np
 
 POLL_INTERVAL_SEC = 1.0
+STREAM_POLL_INTERVAL_SEC = 0.25
+TERMINAL_STATUSES = ("COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT")
 
 
 class RemoteModelError(RuntimeError):
@@ -53,23 +56,63 @@ class RunPodClient:
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             raise RemoteModelError(f"cannot reach model endpoint {self.base}: {e}") from e
 
-    def run(self, job_input):
+    @staticmethod
+    def _pieces(output):
+        """The worker streams every op, so a finished job's output is the list
+        of pieces it yielded (an older encoder-only worker returned one dict)."""
+        pieces = output if isinstance(output, list) else [output]
+        for p in pieces:
+            if isinstance(p, dict) and p.get("error"):
+                raise RemoteModelError(f"model endpoint error: {p['error']}")
+        return pieces
+
+    def run(self, job_input, all_pieces=False):
+        """The job's result: its last output piece, or every piece with all_pieces."""
         deadline = time.monotonic() + self.timeout
         result = self._request(f"{self.base}/runsync", {"input": job_input},
                                timeout=min(self.timeout, 120))
         while True:
             status = result.get("status")
             if status == "COMPLETED":
-                output = result.get("output")
-                if isinstance(output, dict) and output.get("error"):
-                    raise RemoteModelError(f"model endpoint error: {output['error']}")
-                return output
+                pieces = self._pieces(result.get("output"))
+                return pieces if all_pieces else pieces[-1]
             if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
                 raise RemoteModelError(f"model endpoint job {status}: {result.get('error', '')}")
             if time.monotonic() >= deadline:
                 raise RemoteModelError(f"model endpoint did not answer within {self.timeout}s (status {status})")
             time.sleep(POLL_INTERVAL_SEC)
             result = self._request(f"{self.base}/status/{result['id']}")
+
+    def start(self, job_input):
+        """Queue a job without waiting (POST /run); returns its id."""
+        return self._request(f"{self.base}/run", {"input": job_input})["id"]
+
+    def stream(self, job_id):
+        """Output pieces of a running job as the worker yields them (polls
+        GET /stream/<id>), until the job ends or `timeout` runs out."""
+        deadline = time.monotonic() + self.timeout
+        while True:
+            result = self._request(f"{self.base}/stream/{job_id}")
+            items = result.get("stream") or []
+            for item in items:
+                yield from self._pieces(item.get("output"))
+            status = result.get("status")
+            if status == "COMPLETED":
+                return
+            if status in TERMINAL_STATUSES:
+                raise RemoteModelError(f"model endpoint job {status}: {result.get('error', '')}")
+            if time.monotonic() >= deadline:
+                raise RemoteModelError(f"model endpoint did not answer within {self.timeout}s (status {status})")
+            if not items:
+                time.sleep(STREAM_POLL_INTERVAL_SEC)
+
+    def cancel(self, job_id):
+        self._request(f"{self.base}/cancel/{job_id}", {})
+
+    def health(self):
+        """Worker/job counts (GET /health) -- answered by RunPod itself, so it
+        never wakes a worker."""
+        return self._request(f"{self.base}/health", timeout=10)
 
 
 class RemoteEncoder:
@@ -117,3 +160,73 @@ class RemoteReranker:
             return np.zeros(0, dtype=np.float32)
         out = self.client.run({"op": "rerank", "query": query, "texts": list(texts)})
         return np.asarray(out["scores"], dtype=np.float32)
+
+
+class RemoteLLM:
+    """Generation on the worker's vLLM engine. Results use the same stats
+    keys as the webapp's Ollama path (eval_count = completion tokens,
+    prompt_eval_count = prompt tokens)."""
+
+    def __init__(self, client):
+        self.client = client
+
+    @staticmethod
+    def stats(done, response, elapsed):
+        completion = done.get("completion_tokens", 0)
+        gen_sec = done.get("elapsed_sec") or 0
+        return {"response": response, "model": done.get("model"), "elapsed_sec": round(elapsed, 2),
+                "tokens_per_sec": round(completion / gen_sec, 1) if completion and gen_sec else None,
+                "eval_count": completion, "prompt_eval_count": done.get("prompt_tokens", 0)}
+
+    def generate(self, prompt, max_tokens=768, temperature=0.2, json_mode=False):
+        t0 = time.time()
+        pieces = self.client.run({"op": "generate", "prompt": prompt, "max_tokens": max_tokens,
+                                  "temperature": temperature, "json": json_mode}, all_pieces=True)
+        text = "".join(p.get("text", "") for p in pieces)
+        done = next((p for p in pieces if p.get("done")), {})
+        return self.stats(done, text, time.time() - t0)
+
+    def open_stream(self, prompt, max_tokens=768, temperature=0.2):
+        job_id = self.client.start({"op": "generate", "prompt": prompt, "max_tokens": max_tokens,
+                                    "temperature": temperature, "stream": True})
+        return RemoteStream(self.client, job_id)
+
+
+class RemoteStream:
+    """A streaming generation: iterate for ("token", text) ... ("done", stats),
+    like the webapp's Ollama stream. Closing it before the end (the user hit
+    Stop) cancels the job so the GPU stops generating."""
+
+    def __init__(self, client, job_id):
+        self.client = client
+        self.job_id = job_id
+        self.t0 = time.time()
+        self.finished = False
+
+    def __iter__(self):
+        parts = []
+        for piece in self.client.stream(self.job_id):
+            if piece.get("text"):
+                parts.append(piece["text"])
+                yield "token", piece["text"]
+            if piece.get("done"):
+                self.finished = True
+                yield "done", RemoteLLM.stats(piece, "".join(parts), time.time() - self.t0)
+                return
+        self.finished = True
+        raise RemoteModelError("model endpoint stream ended before generation finished")
+
+    def close(self):
+        if not self.finished:
+            self.finished = True
+            try:
+                self.client.cancel(self.job_id)
+            except RemoteModelError as e:
+                print(f"[remote-llm] cancel {self.job_id} failed: {e}")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False

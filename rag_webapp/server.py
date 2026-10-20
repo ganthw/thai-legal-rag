@@ -42,8 +42,9 @@ Run with:
 Then open http://127.0.0.1:8000/ in a browser. Requires `ollama serve`
 to be running (or the Ollama desktop app) on the default port 11434.
 
-Environment variables (all optional):
-    RAG_HOST        bind address            (default 127.0.0.1)
+Environment variables (all optional; also read from a .env file at the repo
+root -- see .env.example -- with real environment variables taking precedence):
+    RAG_HOST       bind address            (default 127.0.0.1)
     RAG_PORT        port                    (default 8000)
     OLLAMA_HOST     Ollama server           (default http://127.0.0.1:11434)
     OLLAMA_NUM_CTX  context window, tokens  (default 16384)
@@ -51,12 +52,19 @@ Environment variables (all optional):
     RAG_RETRIEVAL_DEVICE  cpu | cuda        (default cpu; read by rag_pipeline/config.py)
     RAG_MODEL_ENDPOINT, RUNPOD_API_KEY      query encoder + reranker on a RunPod
                     Serverless endpoint (rag_pipeline/worker/) instead of in-process;
-                    it's woken up in the background on login / page load
+                    it's woken up in the background on login / page load / POST /api/warmup
+    RAG_LLM_BACKEND ollama | runpod         (default ollama; runpod = generate on that same
+                    worker's vLLM, which needs LLM_MODEL set on the endpoint)
+    RAG_LLM_MODEL   model name shown in the UI for the runpod backend
+                    (default typhoon-ai/typhoon2.5-qwen3-4b; the worker decides the real one)
+
+Every LLM call is logged to the llm_usage table (user, feature, tokens).
 """
 
 import json
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -68,6 +76,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+
+
+def load_env_file(path, environ=os.environ):
+    """KEY=value lines from `path` into `environ`; variables already set in the
+    real environment win. Blank lines and # comments are skipped, and values
+    may be wrapped in quotes. A missing file is fine (all settings optional)."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        environ.setdefault(key, value)
+
+
+# Before any import below reads os.environ (rag_pipeline/config.py does).
+load_env_file(ROOT.parent / ".env")
 
 # Reuse rag_pipeline's retrieval + prompt code (sibling project) instead of
 # duplicating the naive-RAG dense retriever here. config.py lives at the
@@ -85,9 +115,14 @@ OLLAMA_HOST = ollama_base_url(os.environ.get("OLLAMA_HOST"))
 # Ollama's own default context is 4K on GPUs under 24GB and it silently drops
 # the start of longer prompts; 10 chunks + chat history run ~9K tokens.
 NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "16384"))
+LLM_BACKEND = os.environ.get("RAG_LLM_BACKEND", "ollama").strip().lower()
+REMOTE_LLM_MODEL = os.environ.get("RAG_LLM_MODEL", "typhoon-ai/typhoon2.5-qwen3-4b").strip()
+if LLM_BACKEND not in ("ollama", "runpod"):
+    raise SystemExit(f"RAG_LLM_BACKEND must be ollama or runpod, not {LLM_BACKEND!r}")
 
 import chat as chat_mod  # noqa: E402  (needs rag_pipeline/src on sys.path)
 import db  # noqa: E402
+from retrieval.remote_models import RemoteModelError  # noqa: E402
 
 SESSION_COOKIE = "rag_session"
 MAX_BODY_BYTES = 20 * 1024 * 1024  # a History import carries whole past runs
@@ -135,33 +170,51 @@ def ollama_request(path, payload=None, timeout=120):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def ollama_generate_json(model, prompt, retries=2, timeout=120):
-    """Like rag_pipeline's ollama_client.generate_json: ask for format=json,
-    retry + strip stray code fences on malformed output (models wrap JSON
-    in ```json fences fairly often despite the format constraint)."""
+def parse_json_reply(text):
+    """The model's reply as JSON, also when it wrapped it in ```json fences
+    (models do that fairly often despite the format constraint). Raises
+    json.JSONDecodeError when it isn't JSON either way."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        stripped = text.strip()
+        for fence in ("```json", "```"):
+            if stripped.startswith(fence):
+                stripped = stripped[len(fence):]
+        return json.loads(stripped.strip().rstrip("`").strip())
+
+
+def generate_json_with_retries(call, model, retries):
+    """call() -> reply text; retry until the reply parses as JSON."""
     last_err = None
     for _ in range(retries + 1):
+        try:
+            return parse_json_reply(call())
+        except json.JSONDecodeError as e:
+            last_err = e
+    raise RuntimeError(f"Failed to get valid JSON from {model} after {retries + 1} attempts: {last_err}")
+
+
+def _add_usage(usage, prompt_tokens, completion_tokens):
+    if usage is not None:
+        usage["prompt_tokens"] = usage.get("prompt_tokens", 0) + (prompt_tokens or 0)
+        usage["completion_tokens"] = usage.get("completion_tokens", 0) + (completion_tokens or 0)
+
+
+def ollama_generate_json(model, prompt, retries=2, timeout=120, usage=None):
+    """Like rag_pipeline's ollama_client.generate_json: ask for format=json,
+    retry + strip stray code fences on malformed output. `usage` (a dict),
+    if given, collects the token counts of every attempt."""
+    def call():
         result = ollama_request(
             "/api/generate",
             {"model": model, "prompt": prompt, "stream": False, "format": "json",
              "options": JSON_OPTIONS, **GEN_EXTRA},
             timeout=timeout,
         )
-        text = result.get("response", "")
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError as e:
-            last_err = e
-            stripped = text.strip()
-            for fence in ("```json", "```"):
-                if stripped.startswith(fence):
-                    stripped = stripped[len(fence):]
-            stripped = stripped.strip().rstrip("`").strip()
-            try:
-                return json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-    raise RuntimeError(f"Failed to get valid JSON from {model} after {retries + 1} attempts: {last_err}")
+        _add_usage(usage, result.get("prompt_eval_count", 0), result.get("eval_count", 0))
+        return result.get("response", "")
+    return generate_json_with_retries(call, model, retries)
 
 
 def _gen_stats(result, model, response, elapsed):
@@ -222,6 +275,109 @@ def iter_ollama_stream(resp, model, t0):
             yield "done", _gen_stats(obj, model, "".join(parts), time.time() - t0)
             return
     raise RuntimeError("Ollama stream ended before generation finished")
+
+
+# ---- LLM backend: local Ollama, or the vLLM on the RunPod worker ----
+# Both give the same result shapes (_gen_stats keys, ("token", text) ...
+# ("done", stats) streams), so the handlers don't care which one runs.
+
+_remote_llm = None
+_remote_llm_lock = threading.Lock()
+
+
+def get_remote_llm():
+    global _remote_llm
+    if _remote_llm is None:
+        with _remote_llm_lock:
+            if _remote_llm is None:
+                import config as cfg  # rag_pipeline/config.py
+                from retrieval.remote_models import RemoteLLM, RunPodClient
+                if not cfg.MODEL_ENDPOINT:
+                    raise RemoteModelError("RAG_LLM_BACKEND=runpod needs RAG_MODEL_ENDPOINT + RUNPOD_API_KEY")
+                _remote_llm = RemoteLLM(RunPodClient(cfg.MODEL_ENDPOINT, cfg.RUNPOD_API_KEY,
+                                                     timeout=cfg.MODEL_ENDPOINT_TIMEOUT))
+    return _remote_llm
+
+
+# Who the current request is for (ThreadingHTTPServer: one thread per
+# request), so usage rows get a user without threading it through every call.
+_request_ctx = threading.local()
+
+
+def record_usage(source, model, prompt_tokens, completion_tokens, elapsed_sec=None):
+    user_id = getattr(_request_ctx, "user_id", None)
+    try:
+        try:
+            get_store().record_llm_usage(user_id, source, model, prompt_tokens, completion_tokens, elapsed_sec)
+        except sqlite3.IntegrityError:  # the account was deleted meanwhile: keep the tokens, not the user
+            get_store().record_llm_usage(None, source, model, prompt_tokens, completion_tokens, elapsed_sec)
+    except Exception as e:  # noqa: BLE001 -- stats must never break a reply
+        print(f"[server] could not record usage: {e}")
+
+
+def llm_generate_json(model, prompt, source):
+    usage = {}
+    t0 = time.time()
+    if LLM_BACKEND == "runpod":
+        model = REMOTE_LLM_MODEL
+        llm = get_remote_llm()
+
+        def call():
+            gen = llm.generate(prompt, max_tokens=JSON_OPTIONS["num_predict"],
+                               temperature=JSON_OPTIONS["temperature"], json_mode=True)
+            _add_usage(usage, gen["prompt_eval_count"], gen["eval_count"])
+            return gen["response"]
+    try:
+        if LLM_BACKEND == "runpod":
+            return generate_json_with_retries(call, model, retries=2)
+        return ollama_generate_json(model, prompt, usage=usage)
+    finally:
+        record_usage(source, model, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0),
+                     round(time.time() - t0, 2))
+
+
+def llm_generate(model, prompt, source):
+    if LLM_BACKEND == "runpod":
+        gen = get_remote_llm().generate(prompt, max_tokens=GEN_OPTIONS["num_predict"],
+                                        temperature=GEN_OPTIONS["temperature"])
+    else:
+        gen = ollama_generate(model, prompt)
+    record_usage(source, gen.get("model") or model, gen.get("prompt_eval_count", 0), gen.get("eval_count", 0),
+                 gen.get("elapsed_sec"))
+    return gen
+
+
+def llm_open_stream(model, prompt):
+    """(stream, t0). A down backend raises here, before any response is sent."""
+    if LLM_BACKEND == "runpod":
+        stream = get_remote_llm().open_stream(prompt, max_tokens=GEN_OPTIONS["num_predict"],
+                                              temperature=GEN_OPTIONS["temperature"])
+        return stream, stream.t0
+    return ollama_open_stream(model, prompt)
+
+
+def iter_llm_stream(stream, model, t0, source):
+    """("token", text) ... ("done", stats); the done stats are logged as usage."""
+    items = stream if LLM_BACKEND == "runpod" else iter_ollama_stream(stream, model, t0)
+    for kind, payload in items:
+        if kind == "done":
+            record_usage(source, payload.get("model") or model, payload.get("prompt_eval_count", 0),
+                         payload.get("eval_count", 0), payload.get("elapsed_sec"))
+        yield kind, payload
+
+
+def llm_models():
+    """[{"name", "size"}] of the chat models the UI can pick from."""
+    if LLM_BACKEND == "runpod":
+        return [{"name": REMOTE_LLM_MODEL, "size": 0}]  # one model; never wakes the GPU to say so
+    return [{"name": m["name"], "size": m.get("size", 0)}
+            for m in ollama_request("/api/tags").get("models", []) if "embed" not in m["name"].lower()]
+
+
+def llm_unreachable_message(e):
+    if LLM_BACKEND == "runpod":
+        return f"Cannot reach the LLM endpoint -- {e}"
+    return f"Cannot reach Ollama at {OLLAMA_HOST} -- is `ollama serve` running? ({e})"
 
 
 # Filters from the webui (POST body `filters`). top_k is capped at Advanced
@@ -522,7 +678,7 @@ class ModularRag:
 
     def _decompose(self, question, gen_model):
         try:
-            result = ollama_generate_json(gen_model, DECOMPOSE_PROMPT.format(question=question))
+            result = llm_generate_json(gen_model, DECOMPOSE_PROMPT.format(question=question), "decompose")
             sub_queries = [q for q in result.get("sub_queries", []) if q and q.strip()]
             return sub_queries[:MAX_SUB_QUERIES] or [question]
         except Exception as e:  # noqa: BLE001 -- fall back rather than fail the whole request
@@ -627,15 +783,23 @@ def health_report():
         index["error"] = rm._load_error
     report["index"] = index
 
-    try:
-        # The model is picked per request in the UI, so any chat model will do.
-        names = [m["name"] for m in ollama_request("/api/tags", timeout=5).get("models", [])
-                 if "embed" not in m["name"].lower()]
-        report["llm"] = {"ok": bool(names), "host": OLLAMA_HOST, "models": names, "num_ctx": NUM_CTX}
-        if not names:
-            report["llm"]["error"] = "no chat model pulled"
-    except Exception as e:  # noqa: BLE001 -- reported, not raised
-        report["llm"] = {"ok": False, "host": OLLAMA_HOST, "error": str(e)}
+    if LLM_BACKEND == "runpod":
+        try:
+            # RunPod answers /health itself (worker + job counts) without waking a worker.
+            report["llm"] = {"ok": True, "backend": "runpod", "model": REMOTE_LLM_MODEL,
+                             "endpoint": get_remote_llm().client.health()}
+        except Exception as e:  # noqa: BLE001 -- reported, not raised
+            report["llm"] = {"ok": False, "backend": "runpod", "error": str(e)}
+    else:
+        try:
+            # The model is picked per request in the UI, so any chat model will do.
+            names = [m["name"] for m in ollama_request("/api/tags", timeout=5).get("models", [])
+                     if "embed" not in m["name"].lower()]
+            report["llm"] = {"ok": bool(names), "host": OLLAMA_HOST, "models": names, "num_ctx": NUM_CTX}
+            if not names:
+                report["llm"]["error"] = "no chat model pulled"
+        except Exception as e:  # noqa: BLE001 -- reported, not raised
+            report["llm"] = {"ok": False, "host": OLLAMA_HOST, "error": str(e)}
 
     ok = all(part["ok"] for part in report.values())
     return ok, report
@@ -730,13 +894,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/models":
             # Public: the status lights poll it before anyone has logged in.
             try:
-                tags = ollama_request("/api/tags")
-                models = [
-                    {"name": m["name"], "size": m.get("size", 0)}
-                    for m in tags.get("models", [])
-                    if "embed" not in m["name"].lower()
-                ]
-                self._send_json({"models": models})
+                self._send_json({"models": llm_models()})
             except (urllib.error.URLError, ConnectionRefusedError) as e:
                 self._send_json(
                     {"error": f"Cannot reach Ollama at {OLLAMA_HOST}: {e}"},
@@ -755,6 +913,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             m = CHAT_RE.fullmatch(path)
             if path == "/api/ps":
+                if LLM_BACKEND == "runpod":
+                    self._send_json({"models": []})  # Ollama-only view; nothing loads locally
+                    return
                 try:
                     self._send_json(ollama_request("/api/ps"))
                 except (urllib.error.URLError, ConnectionRefusedError) as e:
@@ -793,6 +954,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---- POST ----
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        _request_ctx.user_id = None
         if path in ("/api/auth/register", "/api/auth/login"):
             self._handle_auth(register=path.endswith("register"))
             return
@@ -808,8 +970,14 @@ class Handler(BaseHTTPRequestHandler):
         user = self._require_user()
         if user is None:
             return
+        _request_ctx.user_id = user["id"]
         m = CHAT_MESSAGES_RE.fullmatch(path)
-        if path == "/api/generate":
+        if path == "/api/warmup":
+            # The page pings this every few minutes while someone is actively
+            # using it, so the GPU worker stays warm between their questions.
+            retrieval_models.warmup_async()
+            self._send_json({"ok": True})
+        elif path == "/api/generate":
             self._handle_generate_nonrag()
         elif path == "/api/generate_naive":
             self._handle_generate_rag(naive_rag, "Naive RAG")
@@ -1006,7 +1174,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._send_event({"type": "user_message", "message": user_msg, "title": title})
 
-            decision = chat_mod.route(content, history, model, ollama_generate_json, enabled=modules["router"])
+            decision = chat_mod.route(content, history, model,
+                                      lambda m, p: llm_generate_json(m, p, "chat_router"),
+                                      enabled=modules["router"])
             meta["route"] = decision
             meta["route_elapsed_sec"] = round(time.time() - t0, 2)
             self._send_event({"type": "route", **decision, "elapsed_sec": meta["route_elapsed_sec"]})
@@ -1033,9 +1203,9 @@ class Handler(BaseHTTPRequestHandler):
                     meta["reused_sources"] = display_sources(passages)
                 prompt = chat_mod.build_prompt(content, history, passages, searched=False)
 
-            resp, t_gen = ollama_open_stream(model, prompt)
+            resp, t_gen = llm_open_stream(model, prompt)
             with resp:
-                for kind, payload in iter_ollama_stream(resp, model, t_gen):
+                for kind, payload in iter_llm_stream(resp, model, t_gen, "chat"):
                     if kind == "token":
                         parts.append(payload)
                         self._send_event({"type": "token", "text": payload})
@@ -1048,8 +1218,8 @@ class Handler(BaseHTTPRequestHandler):
             disconnected = True
         except urllib.error.HTTPError as e:
             meta["error"] = f"Ollama returned {e.code}: {e.read().decode('utf-8', 'ignore')}"
-        except (urllib.error.URLError, ConnectionRefusedError) as e:
-            meta["error"] = f"Cannot reach Ollama at {OLLAMA_HOST} -- is `ollama serve` running? ({e})"
+        except (urllib.error.URLError, ConnectionRefusedError, RemoteModelError) as e:
+            meta["error"] = llm_unreachable_message(e)
         except Exception as e:  # noqa: BLE001 -- headers are already sent, report in-band
             traceback.print_exc()
             meta["error"] = str(e)
@@ -1088,7 +1258,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed is None:
             return
         model, prompt, stream, _filters = parsed  # filters only steer retrieval
-        self._generate(model, prompt, stream, {})
+        self._generate(model, prompt, stream, {}, source="compare_nonrag")
 
     def _handle_generate_rag(self, rag, label):
         parsed = self._read_generate_body()
@@ -1107,42 +1277,39 @@ class Handler(BaseHTTPRequestHandler):
         meta = {"retrieval_elapsed_sec": round(retrieval_elapsed, 2), "retrieved": display_sources(passages), "label": label,
                 "filters": filters}
         meta.update(extra)
-        self._generate(model, prompt, stream, meta)
+        self._generate(model, prompt, stream, meta, source="compare_" + label.split()[0].lower())
 
-    def _generate(self, model, prompt, stream, meta):
+    def _generate(self, model, prompt, stream, meta, source):
         """Generate and respond: one JSON object, or (stream=True) NDJSON
         events -- meta, token..., done -- where `done` has the same shape as
         the one-shot response. Failing to reach Ollama is still a plain 502
         JSON error in both modes, since it happens before streaming starts."""
         try:
             if stream:
-                resp, t0 = ollama_open_stream(model, prompt)
+                resp, t0 = llm_open_stream(model, prompt)
             else:
-                gen = ollama_generate(model, prompt)
+                gen = llm_generate(model, prompt, source)
         except urllib.error.HTTPError as e:
             self._send_json(
                 {"error": f"Ollama returned {e.code}: {e.read().decode('utf-8', 'ignore')}"},
                 status=502,
             )
             return
-        except (urllib.error.URLError, ConnectionRefusedError) as e:
-            self._send_json(
-                {"error": f"Cannot reach Ollama at {OLLAMA_HOST} -- is `ollama serve` running? ({e})"},
-                status=502,
-            )
+        except (urllib.error.URLError, ConnectionRefusedError, RemoteModelError) as e:
+            self._send_json({"error": llm_unreachable_message(e)}, status=502)
             return
 
         if not stream:
             gen.update(meta)
             self._send_json(gen)
             return
-        self._stream_generation(resp, model, t0, meta)
+        self._stream_generation(resp, model, t0, meta, source)
 
     def _send_event(self, obj):
         self.wfile.write(json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n")
         self.wfile.flush()
 
-    def _stream_generation(self, resp, model, t0, meta):
+    def _stream_generation(self, resp, model, t0, meta, source):
         # HTTP/1.0 response with no Content-Length: the body ends when the
         # connection closes, so no chunked encoding is needed.
         self.send_response(200)
@@ -1152,7 +1319,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with resp:
                 self._send_event({"type": "meta", **meta})
-                for kind, payload in iter_ollama_stream(resp, model, t0):
+                for kind, payload in iter_llm_stream(resp, model, t0, source):
                     if kind == "token":
                         self._send_event({"type": "token", "text": payload})
                     else:
@@ -1176,7 +1343,10 @@ def main():
         threading.Thread(target=retrieval_models.ensure_loaded, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"Serving {ROOT / 'index.html'} at http://{HOST}:{PORT}/")
-    print(f"Proxying Ollama at {OLLAMA_HOST}, num_ctx={NUM_CTX} (make sure `ollama serve` is running)")
+    if LLM_BACKEND == "runpod":
+        print(f"LLM: {REMOTE_LLM_MODEL} on the RunPod worker (RAG_LLM_BACKEND=runpod)")
+    else:
+        print(f"Proxying Ollama at {OLLAMA_HOST}, num_ctx={NUM_CTX} (make sure `ollama serve` is running)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
