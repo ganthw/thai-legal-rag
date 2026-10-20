@@ -118,7 +118,9 @@ sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64�
   — ทดสอบแล้ว: encode 0.4 วิ, generate ~40 token/วิ; cold start ครั้งแรก ~4 นาที (pull image) + โหลด/compile LLM ~2.5 นาที
   — เปลี่ยน env/Model แล้ว worker เก่า (`isStale`) ยังรับ job ต่อ → ตั้ง max workers 0 แล้วกลับเป็น 1 เพื่อบังคับเปลี่ยน
 - **ตั้งค่า server**: `.env` ที่ root (git-ignore; template = `.env.example`) — `server.py` อ่านเองตอนเริ่ม
-- สิ่งที่ยังไม่ได้ทดสอบกับ endpoint จริง: streaming ผ่าน `GET /stream`, `/health`, การ์ดทั้ง 4 จาก server.py (รอ API key ใหม่)
+- ทดสอบ server.py → endpoint จริงแล้ว (2026-10-20): `/api/health` 200, การ์ดทั้ง 4 ตอบได้ + อ้างคดีถูก, streaming (`GET /stream`)
+  token แรก ~5 วิ, ยิง 4 request พร้อมกันผ่านหมด (~31 วิ), `llm_usage` บันทึกครบ — ตอน worker เย็น request แรกรอ ~3 นาที
+  (worker สถานะ `INITIALIZING` ที่ RunPod เปิดเผื่อไว้เองไม่คิดเงิน คิดเฉพาะตัวที่ handler รันอยู่ — ดู `list-endpoint-workers`)
 
 ## ผลทดลองโมเดลใหญ่บน Colab (ลบไฟล์ผลแล้ว 2026-10-13)
 
