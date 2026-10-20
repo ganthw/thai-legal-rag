@@ -107,7 +107,7 @@ sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64�
 
 ### RunPod deploy (2026-10-20)
 
-- **Image**: `<dockerhub-user>/thai-legal-rag-worker:1` (Docker Hub, public; digest `sha256:47f1087a…`)
+- **Image**: `<dockerhub-user>/thai-legal-rag-worker:1.0.0` (Docker Hub, public; digest `sha256:47f1087a…`; endpoint pin ด้วย digest; tag แบบ semver -- build ใหม่ให้ขึ้นเลขเวอร์ชัน)
   — base `vllm/vllm-openai:v0.31.0` (CUDA 13 → endpoint ต้อง minCuda 13.0); encoder+reranker bake อยู่ใน image,
   **LLM ไม่อยู่ใน image** — เลือกด้วย env `LLM_MODEL` + ช่อง **Model** ของ endpoint (RunPod model cache, ตั้งใน console เท่านั้น)
   — Dockerfile: runpod==1.10.0 (1.11+ ชน fastapi ของ vLLM), sentence-transformers ลงแบบ `--no-deps`
