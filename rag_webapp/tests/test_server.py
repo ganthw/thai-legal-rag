@@ -18,6 +18,7 @@ Or directly:
 """
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+os.environ["RAG_ENV_FILE"] = os.devnull  # ignore the developer's .env (RunPod settings)
 import db  # noqa: E402
 import server  # noqa: E402
 

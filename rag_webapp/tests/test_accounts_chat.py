@@ -11,6 +11,8 @@ Run from rag_webapp/:
     python -m unittest discover -s tests -v
 """
 import json
+import io
+import os
 import sys
 import tempfile
 import time
@@ -21,6 +23,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+os.environ["RAG_ENV_FILE"] = os.devnull  # ignore the developer's .env (RunPod settings)
 import server  # noqa: E402  (first: puts rag_pipeline/src on sys.path for chat.py)
 import chat as chat_mod  # noqa: E402
 import db  # noqa: E402
@@ -176,6 +179,93 @@ class AuthTests(FreshStoreTestCase):
 
 
 # ---------------------------------------------------------------- comparison history API
+
+class DeploySettingsTests(FreshStoreTestCase):
+    """Secure cookie, proxy client IP and rate limits (all off by default)."""
+
+    def test_cookie_secure_only_when_enabled(self):
+        for secure in (False, True):
+            with self.subTest(secure=secure), patch("server.SECURE_COOKIE", secure):
+                h = anon_handler("/api/auth/login", {"username": "alice", "password": "secret1"})
+                h.do_POST()
+                self.assertEqual("; Secure" in h._sent_headers[0]["Set-Cookie"], secure)
+
+    def test_registration_can_be_closed(self):
+        with patch("server.REGISTRATION_CLOSED", True):
+            cfg = anon_handler("/api/auth/config")
+            cfg.do_GET()
+            self.assertEqual(cfg._sent[0], (200, {"registration_open": False}))
+            h = anon_handler("/api/auth/register", {"username": "carol", "password": "secret3"})
+            h.do_POST()
+            self.assertEqual(h._sent[0][0], 403)
+            self.assertIsNone(self.store.verify_user("carol", "secret3"))
+            login = anon_handler("/api/auth/login", {"username": "alice", "password": "secret1"})
+            login.do_POST()  # existing accounts still log in
+            self.assertEqual(login._sent[0][0], 200)
+
+    def test_set_password_logs_user_out(self):
+        token = self.store.create_session(self.alice["id"])
+        self.assertTrue(self.store.set_password("alice", "newsecret"))
+        self.assertIsNone(self.store.user_for_session(token))
+        self.assertIsNone(self.store.verify_user("alice", "secret1"))
+        self.assertEqual(self.store.verify_user("alice", "newsecret"), self.alice)
+        self.assertFalse(self.store.set_password("nobody", "whatever1"))
+
+    def test_manage_users_cli(self):
+        import manage_users
+        with patch("db.Store", return_value=self.store), patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(manage_users.main(["add", "carol"]), 0)
+            password = out.getvalue().split("password: ")[1].strip()
+            self.assertEqual(len(password), 12)
+            self.assertEqual(self.store.verify_user("carol", password)["username"], "carol")
+            self.assertEqual(manage_users.main(["list"]), 0)
+            self.assertIn("carol", out.getvalue())
+        with patch("db.Store", return_value=self.store), patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(manage_users.main(["add", "carol"]), 1)  # taken
+            self.assertEqual(manage_users.main(["passwd", "nobody"]), 1)
+
+    def test_client_ip_trusts_forwarded_for_only_behind_proxy(self):
+        h = anon_handler("/api/auth/login")
+        h.headers["X-Forwarded-For"] = "6.6.6.6, 203.0.113.9"
+        with patch("server.TRUST_PROXY", False):
+            self.assertEqual(h._client_ip(), "127.0.0.1")
+        with patch("server.TRUST_PROXY", True):
+            self.assertEqual(h._client_ip(), "203.0.113.9")
+
+    def test_rate_limiter_window(self):
+        rl = server.RateLimiter(2, 60)
+        self.assertEqual(rl.allow("k", now=0), (True, 0))
+        self.assertEqual(rl.allow("k", now=10), (True, 0))
+        self.assertEqual(rl.allow("k", now=20), (False, 41))
+        self.assertTrue(rl.allow("other", now=20)[0])
+        self.assertTrue(rl.allow("k", now=61)[0])  # the first hit has left the window
+        self.assertTrue(server.RateLimiter(0, 60).allow("k")[0])  # 0 = off
+
+    def test_login_attempts_limited_per_ip(self):
+        with patch("server.auth_limiter", server.RateLimiter(2, 600)):
+            statuses = []
+            for _ in range(3):
+                h = anon_handler("/api/auth/login", {"username": "alice", "password": "nope"})
+                h.do_POST()
+                statuses.append(h._sent[0][0])
+            self.assertEqual(statuses, [401, 401, 429])
+            self.assertIn("Retry-After", h._sent_headers[0])
+
+    def test_llm_requests_limited_per_user(self):
+        with patch("server.llm_limiter", server.RateLimiter(1, 600)), \
+                patch.object(server.Handler, "_handle_generate_nonrag") as gen:
+            first = make_handler("/api/generate", {"prompt": "x"}, user=self.alice)
+            first.do_POST()
+            second = make_handler("/api/generate", {"prompt": "x"}, user=self.alice)
+            second.do_POST()
+            other = make_handler("/api/generate", {"prompt": "x"}, user=self.bob)
+            other.do_POST()
+            self.assertEqual(gen.call_count, 2)
+            self.assertEqual(second._sent[0][0], 429)
+            history = make_handler("/api/history", {"model": "m", "prompt": "p", "results": {}}, user=self.alice)
+            history.do_POST()  # non-LLM routes aren't counted
+            self.assertEqual(history._sent[0][0], 200)
+
 
 class HistoryApiTests(FreshStoreTestCase):
     RUN = {"model": "m", "prompt": "q", "filters": {"top_k": 3, "year_from": None, "year_to": None},

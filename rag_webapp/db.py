@@ -149,6 +149,25 @@ class Store:
             return None
         return {"id": row["id"], "username": row["username"]}
 
+    def list_users(self):
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id, username, created_at FROM users ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+
+    def set_password(self, username, password):
+        """New password for an existing user (also logs them out everywhere).
+        False when there's no such user; ValueError for a too-short password."""
+        username = validate_credentials(username, password)
+        salt = secrets.token_hex(16)
+        with self._connect() as conn:
+            row = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+            if row is None:
+                return False
+            conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?",
+                         (salt, _hash_password(password, salt), row["id"]))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (row["id"],))
+        return True
+
     def create_session(self, user_id):
         token = secrets.token_urlsafe(32)
         with self._connect() as conn:

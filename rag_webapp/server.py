@@ -57,6 +57,12 @@ root -- see .env.example -- with real environment variables taking precedence):
                     worker's vLLM, which needs LLM_MODEL set on the endpoint)
     RAG_LLM_MODEL   model name shown in the UI for the runpod backend
                     (default typhoon-ai/typhoon2.5-qwen3-4b; the worker decides the real one)
+    RAG_REGISTRATION_CLOSED  1 = no sign-up on the page (greyed out); create accounts with manage_users.py
+    RAG_SECURE_COOKIE  1 = session cookie gets Secure (serve over HTTPS)
+    RAG_TRUST_PROXY    1 = client IP from X-Forwarded-For (only behind a reverse proxy)
+    RAG_AUTH_RATE_LIMIT  login/register attempts per IP per window   (default 0 = off)
+    RAG_LLM_RATE_LIMIT   LLM requests per user per window            (default 0 = off)
+    RAG_RATE_WINDOW      rate-limit window, seconds                  (default 600)
 
 Every LLM call is logged to the llm_usage table (user, feature, tokens).
 """
@@ -97,7 +103,8 @@ def load_env_file(path, environ=os.environ):
 
 
 # Before any import below reads os.environ (rag_pipeline/config.py does).
-load_env_file(ROOT.parent / ".env")
+# RAG_ENV_FILE points elsewhere (the tests use os.devnull so a developer's .env never leaks in).
+load_env_file(os.environ.get("RAG_ENV_FILE") or ROOT.parent / ".env")
 
 # Reuse rag_pipeline's retrieval + prompt code (sibling project) instead of
 # duplicating the naive-RAG dense retriever here. config.py lives at the
@@ -119,6 +126,20 @@ LLM_BACKEND = os.environ.get("RAG_LLM_BACKEND", "ollama").strip().lower()
 REMOTE_LLM_MODEL = os.environ.get("RAG_LLM_MODEL", "typhoon-ai/typhoon2.5-qwen3-4b").strip()
 if LLM_BACKEND not in ("ollama", "runpod"):
     raise SystemExit(f"RAG_LLM_BACKEND must be ollama or runpod, not {LLM_BACKEND!r}")
+
+
+def env_flag(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# Public deploy behind an HTTPS reverse proxy (Caddy). All off by default, so
+# local dev over plain http://127.0.0.1 works unchanged.
+REGISTRATION_CLOSED = env_flag("RAG_REGISTRATION_CLOSED")  # accounts only via manage_users.py
+SECURE_COOKIE = env_flag("RAG_SECURE_COOKIE")    # session cookie only sent over HTTPS
+TRUST_PROXY = env_flag("RAG_TRUST_PROXY")        # client IP from X-Forwarded-For (set by the proxy)
+RATE_WINDOW_SEC = int(os.environ.get("RAG_RATE_WINDOW", "600"))
+AUTH_RATE_LIMIT = int(os.environ.get("RAG_AUTH_RATE_LIMIT", "0"))  # login/register tries per IP per window
+LLM_RATE_LIMIT = int(os.environ.get("RAG_LLM_RATE_LIMIT", "0"))    # LLM requests per user per window
 
 import chat as chat_mod  # noqa: E402  (needs rag_pipeline/src on sys.path)
 import db  # noqa: E402
@@ -805,10 +826,39 @@ def health_report():
     return ok, report
 
 
+class RateLimiter:
+    """At most `limit` hits per key in any `window` seconds (sliding window).
+    limit <= 0 disables it."""
+
+    def __init__(self, limit, window):
+        self.limit, self.window = limit, window
+        self._hits = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key, now=None):
+        """True and count the hit, or False and the seconds until a slot frees up."""
+        if self.limit <= 0:
+            return True, 0
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            hits = [t for t in self._hits.get(key, ()) if now - t < self.window]
+            if len(hits) >= self.limit:
+                self._hits[key] = hits
+                return False, int(self.window - (now - hits[0])) + 1
+            hits.append(now)
+            self._hits[key] = hits
+            return True, 0
+
+
+auth_limiter = RateLimiter(AUTH_RATE_LIMIT, RATE_WINDOW_SEC)
+llm_limiter = RateLimiter(LLM_RATE_LIMIT, RATE_WINDOW_SEC)
+LLM_PATHS = {"/api/generate", "/api/generate_naive", "/api/generate_advanced", "/api/generate_modular"}
+
+
 class Handler(BaseHTTPRequestHandler):
     # Quiet the default per-request stderr logging noise a bit.
     def log_message(self, fmt, *args):
-        print("[server]", self.address_string(), fmt % args)
+        print("[server]", self._client_ip(), fmt % args)
 
     def _send_json(self, obj, status=200, headers=None):
         body = json.dumps(obj).encode("utf-8")
@@ -878,7 +928,25 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _session_cookie(token, max_age):
-        return {"Set-Cookie": f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"}
+        secure = "; Secure" if SECURE_COOKIE else ""
+        return {"Set-Cookie": f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"}
+
+    def _client_ip(self):
+        """The caller's IP. Behind the proxy every connection comes from
+        127.0.0.1, so trust the proxy's X-Forwarded-For (its last entry is
+        the address the proxy itself saw)."""
+        forwarded = self.headers.get("X-Forwarded-For", "") if TRUST_PROXY else ""
+        if forwarded.strip():
+            return forwarded.split(",")[-1].strip()
+        return self.client_address[0]
+
+    def _over_limit(self, limiter, key):
+        """True after a 429 was sent."""
+        ok, retry_after = limiter.allow(key)
+        if not ok:
+            self._send_json({"error": f"ส่งคำขอถี่เกินไป กรุณารออีก {retry_after} วินาที"}, status=429,
+                            headers={"Retry-After": str(retry_after)})
+        return not ok
 
     # ---- GET ----
     def do_GET(self):
@@ -900,6 +968,9 @@ class Handler(BaseHTTPRequestHandler):
                     {"error": f"Cannot reach Ollama at {OLLAMA_HOST}: {e}"},
                     status=502,
                 )
+        elif path == "/api/auth/config":
+            # Public: the login screen greys out sign-up when it's closed.
+            self._send_json({"registration_open": not REGISTRATION_CLOSED})
         elif path == "/api/auth/me":
             user = self._require_user()
             if user:
@@ -956,6 +1027,11 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         _request_ctx.user_id = None
         if path in ("/api/auth/register", "/api/auth/login"):
+            if self._over_limit(auth_limiter, self._client_ip()):
+                return
+            if path.endswith("register") and REGISTRATION_CLOSED:
+                self._send_json({"error": "ปิดรับสมัครสมาชิกชั่วคราว กรุณาติดต่อผู้ดูแลระบบ"}, status=403)
+                return
             self._handle_auth(register=path.endswith("register"))
             return
         if path == "/api/auth/logout":
@@ -972,6 +1048,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         _request_ctx.user_id = user["id"]
         m = CHAT_MESSAGES_RE.fullmatch(path)
+        if (path in LLM_PATHS or m) and self._over_limit(llm_limiter, user["id"]):
+            return
         if path == "/api/warmup":
             # The page pings this every few minutes while someone is actively
             # using it, so the GPU worker stays warm between their questions.

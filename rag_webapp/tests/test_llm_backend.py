@@ -9,6 +9,7 @@ RemoteLLM and Ollama are always mocked; uses a throwaway database.
 Run from rag_webapp/:
     python -m unittest discover -s tests -v
 """
+import os
 import sys
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+os.environ["RAG_ENV_FILE"] = os.devnull  # ignore the developer's .env (RunPod settings)
 import db  # noqa: E402
 import server  # noqa: E402
 from test_server import make_handler  # noqa: E402

@@ -122,6 +122,25 @@ sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64�
   token แรก ~5 วิ, ยิง 4 request พร้อมกันผ่านหมด (~31 วิ), `llm_usage` บันทึกครบ — ตอน worker เย็น request แรกรอ ~3 นาที
   (worker สถานะ `INITIALIZING` ที่ RunPod เปิดเผื่อไว้เองไม่คิดเงิน คิดเฉพาะตัวที่ handler รันอยู่ — ดู `list-endpoint-workers`)
 
+### Hetzner deploy (LIVE 2026-10-21) — https://<server-ip-dashed>.sslip.io
+
+- **เครื่อง** `thai-legal-rag` = **CAX31** (Arm64, 8 vCPU/16GB/160GB, €20.99/เดือน + IPv4 + Backups), Nuremberg, Ubuntu 24.04, IP `<server-ip>`
+  (CX43 x86 หมดทุก location ตอนสร้าง) — firewall `rag-fw` เปิดแค่ 22/80/443; SSH: `ssh -i ~/.ssh/id_ed25519_hetzner rag@<server-ip>`
+  (key นี้มีอยู่แล้ว อย่าสร้างใหม่); ล็อกอินด้วยรหัสผ่าน + root ปิด, fail2ban, swap 4GB
+- **โครงบนเครื่อง**: `/home/rag/app/` = layout เดียวกับ repo (sibling folders) + `/home/rag/venv` (numpy, scipy, faiss-cpu, huggingface_hub, requests
+  — ไม่มี torch เพราะ encoder/reranker/LLM อยู่บน RunPod) + `/home/rag/app/.env` (chmod 600; production flags ข้างล่าง)
+- **อัปโค้ด**: ไม่มี git remote — ส่งไฟล์ที่ git track (+ไฟล์ใหม่) ด้วย `git ls-files -co --exclude-standard | grep -v -F -e rag_webapp/data/ -e .env | tar -cf - -T - | ssh ... 'tar -xf - -C ~/app'`
+  แล้ว `sudo systemctl restart rag-webapp` (โหลด index ~10 วิ, RAM ~6.5GB) — ข้อมูลใหญ่อัปแล้วด้วย tar ผ่าน ssh (judgments_json ไม่รวม judgments.jsonl)
+- **service** `rag-webapp` (systemd, `MemoryMax=13G`) ฟัง 127.0.0.1:8000; **Caddy** (`/etc/caddy/Caddyfile`) ทำ HTTPS ให้ sslip.io อัตโนมัติ,
+  `flush_interval -1` สำหรับ streaming, http://IP redirect ไป https
+- **env สำหรับ production** (ปิดหมดเป็น default ตอนรัน local): `RAG_REGISTRATION_CLOSED=1` (ปุ่มสมัครเป็นสีเทา, register → 403),
+  `RAG_SECURE_COOKIE=1`, `RAG_TRUST_PROXY=1` (IP จาก X-Forwarded-For — ใช้ทั้ง rate limit และ log), `RAG_AUTH_RATE_LIMIT=10`,
+  `RAG_LLM_RATE_LIMIT=60`, `RAG_RATE_WINDOW=600` (ตัวนับอยู่ใน RAM — restart = ล้าง)
+- **บัญชี**: สร้างด้วย `rag_webapp/manage_users.py` (add/passwd/list) บนเซิร์ฟเวอร์ — user0001–user0010 รหัสสุ่ม 6 หลัก,
+  โพยอยู่ที่ `Desktop/RAG webapp accounts.txt` (นอก repo) — `app.db` บนเซิร์ฟเวอร์เป็นคนละไฟล์กับในเครื่อง ห้ามอัปทับ
+- **tests ไม่อ่าน `.env`** (ตั้ง `RAG_ENV_FILE=os.devnull`) — เคยอ่านแล้วไปปลุก RunPod จริงตอนรัน test
+- smoke test ผ่าน HTTPS (2026-10-21): การ์ด 4 ใบ 200 พร้อมกัน ~28 วิ (worker อุ่น), stream token แรก 1.3 วิ, ดูคดีเต็ม, แชท route→retrieval→token→done
+
 ## ผลทดลองโมเดลใหญ่บน Colab (ลบไฟล์ผลแล้ว 2026-10-13)
 
 เคยเทียบ generation model ใหญ่บน Colab (gemma2-27b, qwen2.5-32b-instruct, typhoon2.5-qwen3-30b)

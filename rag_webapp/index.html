@@ -577,7 +577,7 @@
 <div id="auth-fields" class="hidden space-y-4">
 <div class="grid grid-cols-2 gap-1 p-1 rounded-lg bg-surface-container-high" role="tablist">
 <button type="button" data-auth-tab="login" role="tab" data-mode-tab aria-selected="true" class="py-1.5 rounded font-label-caps text-label-caps text-on-surface-variant" data-i18n="auth.login">เข้าสู่ระบบ</button>
-<button type="button" data-auth-tab="register" role="tab" data-mode-tab aria-selected="false" class="py-1.5 rounded font-label-caps text-label-caps text-on-surface-variant" data-i18n="auth.register">สมัครสมาชิก</button>
+<button id="auth-register-tab" type="button" data-auth-tab="register" role="tab" data-mode-tab aria-selected="false" class="py-1.5 rounded font-label-caps text-label-caps text-on-surface-variant disabled:opacity-40 disabled:cursor-not-allowed" data-i18n="auth.register">สมัครสมาชิก</button>
 </div>
 <label class="block space-y-1"><span class="font-label-caps text-label-caps text-on-surface-variant" data-i18n="auth.username">ชื่อผู้ใช้</span><input id="auth-username" autocomplete="username" class="w-full bg-surface text-on-surface border border-outline-variant rounded px-3 py-2 font-body-base text-body-base focus:border-primary focus:ring-1 focus:ring-primary"></label>
 <label class="block space-y-1"><span class="font-label-caps text-label-caps text-on-surface-variant" data-i18n="auth.password">รหัสผ่าน</span><input id="auth-password" type="password" autocomplete="current-password" class="w-full bg-surface text-on-surface border border-outline-variant rounded px-3 py-2 font-body-base text-body-base focus:border-primary focus:ring-1 focus:ring-primary"></label>
@@ -1812,6 +1812,15 @@
   // Chat is the landing mode; #compare (e.g. after a refresh there) keeps the dashboard.
   setMode(location.hash.slice(1));
   setAuthMode('login');
+  // Sign-up can be closed on the server (accounts made by the admin instead):
+  // the tab stays visible but greyed out.
+  api('/api/auth/config', { allow401: true }).then(function (cfg) {
+    if (cfg.registration_open !== false) return;
+    var tab = document.getElementById('auth-register-tab');
+    tab.disabled = true;
+    tab.setAttribute('data-i18n-title', 'auth.registerClosed');
+    tab.title = t('auth.registerClosed');
+  }).catch(function () {});
   setSubmitMode('submit');
   // Who is logged in decides between the login screen and the app.
   api('/api/auth/me', { allow401: true })
