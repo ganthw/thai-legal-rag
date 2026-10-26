@@ -121,7 +121,8 @@ sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64�
   (vLLM 0.30.0, CUDA 13) + `MODEL_NAME=typhoon-ai/typhoon-ocr1.5-2b` (ชื่อเดิม scb10x/… redirect มาที่นี่), `MAX_MODEL_LEN=16384`,
   `LIMIT_MM_PER_PROMPT={"image":1}` (ต้องเป็น JSON — `image=1` ทำ vLLM ไม่ยอมเริ่ม); GPU AMPERE_16 ($0.58/ชม.) + AMPERE_24 สำรอง, workers 0/1, idle 120 วิ, FlashBoot
   — ทดสอบแล้ว: cold start ~3 นาที (โหลด+compile), อ่านภาพไทย 1 บรรทัดได้ตรงทุกตัวใน ~1 วิ; เปิดใช้ด้วย `RAG_OCR_ENDPOINT` ใน `.env`
-  — **API key ใน `.env` ต้องได้สิทธิ์ endpoint นี้ด้วย** (key เดิมผูกแค่ `k0jjrbvbbg4vxw` → 403)
+  — API key ใน `.env` ต้องได้สิทธิ์ทั้งสอง endpoint (เพิ่มสิทธิ์แล้ว 2026-10-27; ก่อนเพิ่มได้ 403, เพิ่มแล้วรอสักครู่กว่าจะมีผล)
+  — ทดสอบผ่านเว็บแล้ว (2026-10-27): PDF สแกน 2 หน้า → OCR → embed → ค้นในคดี ~10 วิ ตอน worker อุ่น (ตอนเย็นรอปลุก encoder ~3 นาที)
 - **ตั้งค่า server**: `.env` ที่ root (git-ignore; template = `.env.example`) — `server.py` อ่านเองตอนเริ่ม
 - ทดสอบ server.py → endpoint จริงแล้ว (2026-10-20): `/api/health` 200, การ์ดทั้ง 4 ตอบได้ + อ้างคดีถูก, streaming (`GET /stream`)
   token แรก ~5 วิ, ยิง 4 request พร้อมกันผ่านหมด (~31 วิ), `llm_usage` บันทึกครบ — ตอน worker เย็น request แรกรอ ~3 นาที
