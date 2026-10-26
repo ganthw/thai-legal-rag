@@ -146,7 +146,7 @@ sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64�
 เคยเทียบ generation model ใหญ่บน Colab (gemma2-27b, qwen2.5-32b-instruct, typhoon2.5-qwen3-30b)
 — สรุป: มีแค่ qwen2.5-32b ที่ชนะ baseline typhoon 4B
 
-## `rag_webapp/` (เดิม `rag_chatbot_webui/`) — เว็บแดชบอร์ดเทียบ RAG สด (จำเป็น, สถานะ: PAUSED)
+## `rag_webapp/` (เดิม `rag_chatbot_webui/`) — เว็บแดชบอร์ดเทียบ RAG สด (จำเป็น, สถานะ: LIVE บน Hetzner ตั้งแต่ 2026-10-21)
 
 Dashboard สำหรับรันเทียบ 4 โหมด RAG (Non-RAG / Naive RAG / Advanced RAG / Modular RAG)
 สด ๆ ผ่าน Ollama ในเบราว์เซอร์ — **reuse retrieval code จาก `rag_pipeline/` โดยตรง** (import
@@ -192,7 +192,8 @@ tests/test_llm_backend.py  backend ollama/runpod, การบันทึก ll
 ไป GPU endpoint; ปลุก endpoint เบื้องหลังตอนล็อกอิน/เปิดหน้า) — `GET /api/health` (public) = สถานะ db/index/llm, 200 หรือ 503
 + (2026-10-20) `RAG_LLM_BACKEND` (ollama|runpod), `RAG_LLM_MODEL`; ทุก env อ่านจาก `.env` ที่ root ได้ (env จริงชนะ);
 POST /api/warmup + หน้าเว็บส่ง warmup ทุก 5 นาทีขณะแท็บเปิดและผู้ใช้ active (≤30 นาที); ทุก LLM call บันทึกลงตาราง `llm_usage`
-สถานะ: การ์ดทั้ง 4 ใช้งานได้ (LIVE) แล้ว แต่ผู้ใช้ขอพักงานนี้ไว้เมื่อ 2026-08-20
+สถานะ: การ์ดทั้ง 4 + แชท ใช้งานจริงแล้ว — production อยู่บน Hetzner + RunPod (ดูหัวข้อ "Hetzner deploy")
+รัน local ใช้ Ollama เป็น default หรือตั้ง `RAG_LLM_BACKEND=runpod` ใน `.env`
 
 **ก่อน deploy ใช้จริง**: รัน `python -m unittest discover -s tests -v` จากในโฟลเดอร์นี้ก่อนเสมอ
 (113 tests, ~2 วินาที, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
