@@ -112,6 +112,7 @@ def start_fake_backend():
         patch("server.case_store.get", fake_case),
         patch("chat.retrieve", lambda queries, modules, top_k, year_range, models: passages(top_k)),
         patch("server.print", lambda *a, **k: None, create=True),  # quiet the access log
+        patch("server.REGISTRATION_CLOSED", True),  # as on the public server
     ]
     for rag in (server.naive_rag, server.advanced_rag, server.modular_rag):
         patches.append(patch.object(rag, "retrieve_and_build_prompt", fake_retrieve_and_build_prompt))
@@ -259,8 +260,49 @@ def walk(page, shots):
     run.shot("phone-nav")
     p.click("#nav-close")
 
-    # ---- log out
+    # ---- smaller controls (no screenshots, so the set above stays comparable)
     p.set_viewport_size({"width": 1366, "height": 900})
+    p.locator("#chat-list [data-chat-open]").first.click()  # a reload lands on a new, empty chat
+    p.locator("#chat-messages [data-src-idx]").first.click()
+    expect(p.locator("#case-overlay")).to_be_visible()
+    p.keyboard.press("Escape")
+    expect(p.locator("#case-overlay")).to_be_hidden()
+    p.click('[data-filters-toggle="chat"]')
+    expect(p.locator("#filters-panel")).to_be_visible()
+    p.keyboard.press("Escape")
+    expect(p.locator("#filters-panel")).to_be_hidden()
+    print("  ok  Escape closes the case viewer and the filters")
+
+    p.locator('#sidenav [data-mode-tab="compare"]').click()
+    expect(p.locator('[data-filters-toggle="compare"]')).to_contain_text("2550")  # kept across the reload
+    p.click("#new-compare-btn")
+    p.locator("#examples [data-example]").first.click()
+    expect(p.locator("#global-prompt")).not_to_have_value("")
+    expect(p.locator("#examples")).to_be_hidden()
+    p.locator("#history-list [data-history-delete]").first.click()
+    expect(p.locator("#history-list [data-history-id]")).to_have_count(1)
+    p.reload()
+    expect(p.locator("#history-list [data-history-id]")).to_have_count(1)  # the delete reached the server
+    print("  ok  example question, delete one comparison")
+
+    p.locator('#sidenav [data-mode-tab="chat"]').click()
+    p.locator("#chat-list [data-chat-delete]").first.click()
+    expect(p.locator("#chat-list [data-chat-id]")).to_have_count(0)
+    print("  ok  delete a chat")
+
+    p.context.clear_cookies()  # the session ends while the page is open
+    p.fill("#chat-input", QUESTION)
+    p.press("#chat-input", "Enter")
+    expect(p.locator("#auth-screen")).to_be_visible()
+    expect(p.locator("#auth-error")).to_contain_text("หมดอายุ")
+    expect(p.locator("#auth-register-tab")).to_be_disabled()  # sign-up closed on the server
+    p.fill("#auth-username", "e2e")
+    p.fill("#auth-password", "e2e-pass1")
+    p.click("#auth-submit")
+    expect(p.locator("#auth-screen")).to_be_hidden()
+    print("  ok  expired session -> login screen -> back in")
+
+    # ---- log out
     p.click("#settings-btn")
     p.click("#logout-btn")
     expect(p.locator("#auth-screen")).to_be_visible()

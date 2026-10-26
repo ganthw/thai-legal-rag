@@ -10,6 +10,8 @@
 - กด STOP แล้วยกเลิกงานบน LLM ทันที + บันทึกคำตอบแชทครึ่งเดียวเป็น "หยุดแล้ว" (เหมือนเดิม แต่ทำผ่าน generator ที่ปิดเสมอ)
 - ไม่เปิด /docs /openapi.json บนเว็บจริง, error ทุกตัวเป็น JSON
 - `rag_webapp/requirements.txt` (pin fastapi/starlette/uvicorn); tests 131 ตัว ใช้ TestClient
+- หน้าเว็บ: CSS build ด้วย Tailwind (เลิกโหลด Tailwind CDN ตอนเปิดหน้า), marked/DOMPurify เสิร์ฟจากเว็บเราเอง,
+  JS แยกเป็น ES modules ใน `static/js/` — หน้าตาและการทำงานเหมือนเดิมทุกพิกเซล (ตรวจด้วย `tests/e2e_ui.py`)
 
 ## 1.0.1 — 2026-10-26
 

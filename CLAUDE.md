@@ -161,8 +161,13 @@ Dashboard สำหรับรันเทียบ 4 โหมด RAG (Non-RAG
 DESIGN.md            design tokens/theme ของหน้าเว็บ
 design/ui_mockup.html mockup UI (ก่อนโค้ดจริง)
 screenshot.png       screenshot หน้าจอ
-index.html            frontend (static, เสิร์ฟโดย server.py) — หน้าล็อกอิน + 2 โหมด: เทียบ RAG (#compare) / แชท (#chat)
-chat.js               หน้าแชท (ใช้ helper จาก window.RagApp ใน index.html)
+index.html            โครง HTML ล้วน (290 บรรทัด) — หน้าล็อกอิน + 2 โหมด: เทียบ RAG (#compare) / แชท (#chat)
+static/js/            JS เป็น ES modules (2026-10-26, เดิมเป็นก้อนเดียวใน index.html): index.html โหลด main.js ตัวเดียว →
+                        util, api, notices, prompt, cards, case-viewer, status, filters, exporter, history, settings,
+                        auth, mode, compare, chat.js (หน้าแชท) — i18n.js (window.I18N) ยังเป็น classic script โหลดก่อน
+static/app.css        CSS ที่ build แล้ว (commit ไว้; เซิร์ฟเวอร์ไม่ต้องมี Node) + static/vendor/ (marked, DOMPurify)
+frontend/             ซอร์สของ build: tailwind.config.js, src/app.css (สี --c-*/ธีมมืด/markdown), package.json
+                        (Tailwind 3.4.17 + plugins เวอร์ชันเดียวกับ CDN เดิม) — แก้ class/CSS แล้วรัน `npm run build` ในโฟลเดอร์นี้
 chat.py               logic แชท: LLM router ตัดสินใจว่าต้องค้นไหม + เขียนคำค้นใหม่จากบทสนทนา,
                         โมดูลเปิด/ปิดได้ (router / decompose / hybrid / rerank; preset Naive/Advanced/Modular)
 db.py                 SQLite (data/app.db): users (PBKDF2), sessions (cookie HttpOnly), compare_runs, chats, chat_messages
@@ -188,11 +193,14 @@ tests/test_server.py  unit tests (mock Ollama, ไม่ต้องมี GPU/e
 tests/test_accounts_chat.py  บัญชี/session, History ต่อบัญชี, router + โมดูลแชท, chat streaming + การบันทึก
                         (ใช้ฐานข้อมูลชั่วคราวเสมอ ไม่แตะ data/app.db)
 tests/test_llm_backend.py  backend ollama/runpod, การบันทึก llm_usage, /api/warmup, ตัวอ่าน .env
+tests/e2e_ui.py       เดินทั้งหน้าใน Chromium (Playwright) กับ app จริง + LLM/การค้นปลอม: ล็อกอิน, แชท, ดูคดี, การ์ด 4 ใบ,
+                        ตัวกรอง, export, ประวัติ, STOP, ธีม/ภาษา, มือถือ, session หมดอายุ — ไม่อยู่ใน unittest discover;
+                        `--shots DIR` เก็บภาพไว้เทียบก่อน/หลังแก้หน้าเว็บ (ใช้ยืนยันว่าย้าย CSS/JS แล้วหน้าตาเหมือนเดิมทุกพิกเซล)
 ```
 
 หน้าเว็บ (index.html, เพิ่ม 2026-10-12): streaming + ปุ่ม STOP, ดูคดีเต็ม, History (ต่อบัญชี)/Filters (แยกค่าหน้าเทียบกับแชท),
 ไฮไลต์คดีที่หลายการ์ดค้นเจอตรงกัน, ตัวอย่างคำถาม, Export Markdown/JSON, คำเตือนกฎหมายที่ footer,
-รองรับมือถือ (เมนู ☰), ธีมมืด (สีเป็น CSS variables `--c-*` ใน `<style>` สลับด้วย `html.dark`)
+รองรับมือถือ (เมนู ☰), ธีมมืด (สีเป็น CSS variables `--c-*` ใน `frontend/src/app.css` สลับด้วย `html.dark`)
 
 รันด้วย `python server.py` แล้วเปิด `http://127.0.0.1:8000/` — **ต้องมี `ollama serve` รันอยู่**
 ตั้งค่าผ่าน env ได้ (2026-10-14): `RAG_HOST`, `RAG_PORT`, `OLLAMA_HOST`, `OLLAMA_NUM_CTX` (default 16384 —

@@ -162,7 +162,7 @@ class AuthTests(FreshStoreTestCase):
 
     def test_page_and_static_files_are_public(self):
         # i18n.js loads before login: the login screen is translated too.
-        for path in ("/", "/static/js/app.js", "/static/js/chat.js", "/static/js/i18n.js", "/static/app.css",
+        for path in ("/", "/static/js/main.js", "/static/js/chat.js", "/static/js/i18n.js", "/static/app.css",
                      "/static/vendor/marked.min.js", "/static/vendor/purify.min.js"):
             with self.subTest(path=path):
                 r = api(None).get(path)
