@@ -24,21 +24,25 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
+
+import anyio
+from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ["RAG_ENV_FILE"] = os.devnull  # ignore the developer's .env (RunPod settings)
 import db  # noqa: E402
 import server  # noqa: E402
 
-TEST_USER = {"id": 1, "username": "tester"}
+TEST_USER = None  # the account api() logs in as by default; created in setUpModule
 
 
 def setUpModule():
     # Never touch the real data/app.db: every test in this module shares a throwaway one.
-    global _tmpdir
+    global _tmpdir, TEST_USER
     _tmpdir = tempfile.TemporaryDirectory()
     server._store = db.Store(Path(_tmpdir.name) / "test.db")
+    TEST_USER = server._store.create_user("tester", "password1")
 
 
 def tearDownModule():
@@ -46,29 +50,23 @@ def tearDownModule():
     _tmpdir.cleanup()
 
 
-def make_handler(path="/api/generate", body=None, user=TEST_USER):
-    """Build a server.Handler instance without a real socket.
+def api(user="default"):
+    """TestClient for server.app, logged in as `user` through a real session
+    cookie (None = anonymous; default = TEST_USER). Requests come from
+    127.0.0.1, like the proxy's. Needs a throwaway store in server._store --
+    it refuses to open the real data/app.db."""
+    if server._store is None:
+        raise RuntimeError("tests must set server._store to a throwaway db.Store first")
+    client = TestClient(server.app, client=("127.0.0.1", 50000))
+    user = TEST_USER if user == "default" else user
+    if user is not None:
+        client.cookies.set(server.SESSION_COOKIE, server.get_store().create_session(user["id"]))
+    return client
 
-    BaseHTTPRequestHandler.__init__ normally parses a live connection and
-    immediately dispatches the request, so it can't be used to set up a
-    handler for a single method call. Bypass it via __new__ and set only
-    the attributes do_GET/do_POST/_handle_* actually touch. `_send_json` is
-    replaced with a recorder instead of being left to write real HTTP
-    response bytes, so assertions read (status, obj) pairs directly.
-    `user` is who the request is logged in as (None = anonymous); auth
-    itself is covered against the real session store in AuthTests.
-    """
-    h = server.Handler.__new__(server.Handler)
-    h.path = path
-    payload = json.dumps(body).encode("utf-8") if body is not None else b""
-    h.rfile = io.BytesIO(payload)
-    h.headers = {"Content-Length": str(len(payload))}
-    h.wfile = io.BytesIO()
-    h.client_address = ("127.0.0.1", 0)
-    h._sent = []
-    h._send_json = MagicMock(side_effect=lambda obj, status=200, headers=None: h._sent.append((status, obj)))
-    h._current_user = MagicMock(return_value=user)
-    return h
+
+def read_events(response):
+    """The NDJSON events of a streamed reply."""
+    return [json.loads(line) for line in response.text.splitlines() if line]
 
 
 class OllamaGenerateJsonTests(unittest.TestCase):
@@ -179,54 +177,49 @@ class HandleGenerateNonragTests(unittest.TestCase):
     """/api/generate -- the plain Non-RAG passthrough to Ollama."""
 
     def test_missing_model_returns_400(self):
-        h = make_handler(body={"prompt": "hi"})
-        h._handle_generate_nonrag()
-        status, obj = h._sent[0]
-        self.assertEqual(status, 400)
-        self.assertIn("error", obj)
+        r = api().post("/api/generate", json={"prompt": "hi"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("error", r.json())
 
     def test_missing_prompt_returns_400(self):
-        h = make_handler(body={"model": "some-model"})
-        h._handle_generate_nonrag()
-        status, _ = h._sent[0]
-        self.assertEqual(status, 400)
+        r = api().post("/api/generate", json={"model": "some-model"})
+        self.assertEqual(r.status_code, 400)
 
     def test_invalid_json_body_returns_400(self):
-        h = make_handler()
-        h.rfile = io.BytesIO(b"{not valid json")
-        h.headers = {"Content-Length": str(len(h.rfile.getvalue()))}
-        h._handle_generate_nonrag()
-        status, _ = h._sent[0]
-        self.assertEqual(status, 400)
+        r = api().post("/api/generate", content=b"{not valid json", headers={"Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_non_object_body_returns_400(self):
+        r = api().post("/api/generate", json=["model", "prompt"])
+        self.assertEqual(r.status_code, 400)
+
+    def test_oversized_body_returns_413(self):
+        with patch("server.MAX_BODY_BYTES", 10):
+            r = api().post("/api/generate", json={"model": "m", "prompt": "a long enough prompt"})
+        self.assertEqual(r.status_code, 413)
 
     @patch("server.ollama_generate")
     def test_success_forwards_ollama_result(self, mock_gen):
         mock_gen.return_value = {"response": "answer", "model": "m", "elapsed_sec": 1.0,
                                   "tokens_per_sec": 10.0, "eval_count": 5, "prompt_eval_count": 3}
-        h = make_handler(body={"model": "m", "prompt": "hi"})
-        h._handle_generate_nonrag()
-        status, obj = h._sent[0]
-        self.assertEqual(status, 200)
-        self.assertEqual(obj["response"], "answer")
+        r = api().post("/api/generate", json={"model": "m", "prompt": "hi"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["response"], "answer")
 
     @patch("server.ollama_generate")
     def test_ollama_down_returns_502_with_actionable_message(self, mock_gen):
         mock_gen.side_effect = ConnectionRefusedError("no server")
-        h = make_handler(body={"model": "m", "prompt": "hi"})
-        h._handle_generate_nonrag()
-        status, obj = h._sent[0]
-        self.assertEqual(status, 502)
-        self.assertIn("ollama serve", obj["error"])
+        r = api().post("/api/generate", json={"model": "m", "prompt": "hi"})
+        self.assertEqual(r.status_code, 502)
+        self.assertIn("ollama serve", r.json()["error"])
 
     @patch("server.ollama_generate")
     def test_ollama_http_error_returns_502(self, mock_gen):
         mock_gen.side_effect = urllib.error.HTTPError(
             "http://x", 500, "Internal Error", {}, io.BytesIO(b"boom"))
-        h = make_handler(body={"model": "m", "prompt": "hi"})
-        h._handle_generate_nonrag()
-        status, obj = h._sent[0]
-        self.assertEqual(status, 502)
-        self.assertIn("500", obj["error"])
+        r = api().post("/api/generate", json={"model": "m", "prompt": "hi"})
+        self.assertEqual(r.status_code, 502)
+        self.assertIn("500", r.json()["error"])
 
 
 class HandleGenerateRagTests(unittest.TestCase):
@@ -243,29 +236,28 @@ class HandleGenerateRagTests(unittest.TestCase):
         rag.retrieve_and_build_prompt.return_value = ("built prompt", passages, extra or {})
         return rag
 
+    @staticmethod
+    def _post(rag, body, path="/api/generate_naive", target="server.naive_rag"):
+        with patch(target, rag):
+            return api().post(path, json=body)
+
     def test_missing_fields_returns_400(self):
-        h = make_handler(body={"model": "m"})
-        h._handle_generate_rag(self._fake_rag([]), "Naive RAG")
-        status, _ = h._sent[0]
-        self.assertEqual(status, 400)
+        r = self._post(self._fake_rag([]), {"model": "m"})
+        self.assertEqual(r.status_code, 400)
 
     def test_retrieval_failure_returns_502(self):
         rag = MagicMock()
         rag.retrieve_and_build_prompt.side_effect = RuntimeError("retriever failed to load")
-        h = make_handler(body={"model": "m", "prompt": "q"})
-        h._handle_generate_rag(rag, "Naive RAG")
-        status, obj = h._sent[0]
-        self.assertEqual(status, 502)
-        self.assertIn("retriever failed to load", obj["error"])
+        r = self._post(rag, {"model": "m", "prompt": "q"})
+        self.assertEqual(r.status_code, 502)
+        self.assertIn("retriever failed to load", r.json()["error"])
 
     @patch("server.ollama_generate")
     def test_generation_failure_returns_502(self, mock_gen):
         mock_gen.side_effect = ConnectionRefusedError("down")
         rag = self._fake_rag([{"case_number": "1/2500", "year": 2500, "score": 0.9}])
-        h = make_handler(body={"model": "m", "prompt": "q"})
-        h._handle_generate_rag(rag, "Naive RAG")
-        status, _ = h._sent[0]
-        self.assertEqual(status, 502)
+        r = self._post(rag, {"model": "m", "prompt": "q"})
+        self.assertEqual(r.status_code, 502)
 
     @patch("server.ollama_generate")
     def test_dedups_by_case_number(self, mock_gen):
@@ -275,19 +267,15 @@ class HandleGenerateRagTests(unittest.TestCase):
             {"case_number": "1/2500", "year": 2500, "score": 0.7},  # dup docid, same case_number
             {"case_number": "2/2510", "year": 2510, "score": 0.5},
         ]
-        h = make_handler(body={"model": "m", "prompt": "q"})
-        h._handle_generate_rag(self._fake_rag(passages), "Naive RAG")
-        status, obj = h._sent[0]
-        self.assertEqual(status, 200)
-        self.assertEqual([r["case_number"] for r in obj["retrieved"]], ["1/2500", "2/2510"])
+        r = self._post(self._fake_rag(passages), {"model": "m", "prompt": "q"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([x["case_number"] for x in r.json()["retrieved"]], ["1/2500", "2/2510"])
 
     @patch("server.ollama_generate")
     def test_retrieved_carries_docid_and_matched_text(self, mock_gen):
         mock_gen.return_value = {"response": "answer"}
         passages = [{"case_number": "1/2500", "year": 2500, "score": 0.9, "docid": "123", "text": "chunk"}]
-        h = make_handler(body={"model": "m", "prompt": "q"})
-        h._handle_generate_rag(self._fake_rag(passages), "Naive RAG")
-        _, obj = h._sent[0]
+        obj = self._post(self._fake_rag(passages), {"model": "m", "prompt": "q"}).json()
         self.assertEqual(obj["retrieved"][0]["docid"], "123")
         self.assertEqual(obj["retrieved"][0]["text"], "chunk")
 
@@ -295,12 +283,10 @@ class HandleGenerateRagTests(unittest.TestCase):
     def test_extra_fields_and_label_merged_into_response(self, mock_gen):
         mock_gen.return_value = {"response": "answer"}
         rag = self._fake_rag([], extra={"sub_queries": ["a", "b"]})
-        h = make_handler(body={"model": "m", "prompt": "q"})
-        h._handle_generate_rag(rag, "Modular RAG")
-        status, obj = h._sent[0]
-        self.assertEqual(status, 200)
-        self.assertEqual(obj["sub_queries"], ["a", "b"])
-        self.assertEqual(obj["label"], "Modular RAG")
+        r = self._post(rag, {"model": "m", "prompt": "q"}, "/api/generate_modular", "server.modular_rag")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["sub_queries"], ["a", "b"])
+        self.assertEqual(r.json()["label"], "Modular RAG")
 
 
 class FilterParsingTests(unittest.TestCase):
@@ -337,21 +323,21 @@ class HandleGenerateFiltersTests(unittest.TestCase):
         mock_gen.return_value = {"response": "answer"}
         rag = MagicMock()
         rag.retrieve_and_build_prompt.return_value = ("built prompt", [], {})
-        h = make_handler(body={"model": "m", "prompt": "q", "filters": {"top_k": 4, "year_from": 2550}})
-        h._handle_generate_rag(rag, "Advanced RAG")
+        with patch("server.advanced_rag", rag):
+            r = api().post("/api/generate_advanced",
+                           json={"model": "m", "prompt": "q", "filters": {"top_k": 4, "year_from": 2550}})
         want = {"top_k": 4, "year_from": 2550, "year_to": None}
         rag.retrieve_and_build_prompt.assert_called_once_with("q", "m", want)
-        status, obj = h._sent[0]
-        self.assertEqual(status, 200)
-        self.assertEqual(obj["filters"], want)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["filters"], want)
 
     def test_invalid_filters_return_400_without_retrieval(self):
         rag = MagicMock()
-        h = make_handler(body={"model": "m", "prompt": "q", "filters": {"year_from": 2560, "year_to": 2550}})
-        h._handle_generate_rag(rag, "Naive RAG")
-        status, obj = h._sent[0]
-        self.assertEqual(status, 400)
-        self.assertIn("year_from", obj["error"])
+        with patch("server.naive_rag", rag):
+            r = api().post("/api/generate_naive",
+                           json={"model": "m", "prompt": "q", "filters": {"year_from": 2560, "year_to": 2550}})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("year_from", r.json()["error"])
         rag.retrieve_and_build_prompt.assert_not_called()
 
 
@@ -427,16 +413,24 @@ class RagFilterPlumbingTests(unittest.TestCase):
 
 class DoGetRoutingTests(unittest.TestCase):
     def test_index_serves_index_html(self):
-        h = make_handler(path="/")
-        h._send_file = MagicMock()
-        h.do_GET()
-        h._send_file.assert_called_once_with("index.html", "text/html; charset=utf-8")
+        for path in ("/", "/index.html"):
+            with self.subTest(path=path):
+                r = api(None).get(path)
+                self.assertEqual(r.status_code, 200)
+                self.assertTrue(r.headers["content-type"].startswith("text/html"))
+                self.assertEqual(r.headers["cache-control"], "no-cache")
 
     def test_unknown_path_returns_404(self):
-        h = make_handler(path="/nope")
-        h.send_error = MagicMock()
-        h.do_GET()
-        h.send_error.assert_called_once_with(404, "Not found")
+        for path in ("/nope", "/.env", "/.git/config", "/server.py", "/data/app.db", "/api/nope"):
+            with self.subTest(path=path):
+                r = api().get(path)
+                self.assertEqual(r.status_code, 404)
+                self.assertEqual(r.json(), {"error": "Not found"})
+
+    def test_no_api_docs_exposed(self):
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            with self.subTest(path=path):
+                self.assertEqual(api(None).get(path).status_code, 404)
 
     @patch("server.ollama_request")
     def test_api_models_filters_out_embedding_models(self, mock_req):
@@ -444,19 +438,14 @@ class DoGetRoutingTests(unittest.TestCase):
             {"name": "gemma3:4b", "size": 100},
             {"name": "bge-m3-embed", "size": 50},
         ]}
-        h = make_handler(path="/api/models")
-        h.do_GET()
-        status, obj = h._sent[0]
-        self.assertEqual(status, 200)
-        self.assertEqual([m["name"] for m in obj["models"]], ["gemma3:4b"])
+        r = api(None).get("/api/models")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([m["name"] for m in r.json()["models"]], ["gemma3:4b"])
 
     @patch("server.ollama_request")
     def test_api_models_ollama_down_returns_502(self, mock_req):
         mock_req.side_effect = ConnectionRefusedError("down")
-        h = make_handler(path="/api/models")
-        h.do_GET()
-        status, _ = h._sent[0]
-        self.assertEqual(status, 502)
+        self.assertEqual(api(None).get("/api/models").status_code, 502)
 
 
 ALL_INDEX_FILES = {"chunks": True, "docid_index": True, "chunk_embeddings": True,
@@ -471,9 +460,8 @@ class HealthTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def get_health(self):
-        h = make_handler(path="/api/health", user=None)
-        h.do_GET()
-        return h._sent[0]
+        r = api(None).get("/api/health")  # public
+        return r.status_code, r.json()
 
     @patch("server.ollama_request")
     def test_all_ok_returns_200(self, mock_req, _files):
@@ -544,32 +532,14 @@ class WarmupTests(unittest.TestCase):
 
     @patch("server.retrieval_models")
     def test_login_triggers_warmup(self, rm):
-        get_store = server.get_store()
-        try:
-            get_store.create_user("warmup_user", "password123")
-        except ValueError:
-            pass
-        h = make_handler(path="/api/auth/login", body={"username": "warmup_user", "password": "password123"})
-        h.do_POST()
-        self.assertEqual(h._sent[0][0], 200)
+        r = api(None).post("/api/auth/login", json={"username": "tester", "password": "password1"})
+        self.assertEqual(r.status_code, 200)
         rm.warmup_async.assert_called_once()
 
 
 def ollama_ndjson(*objs):
     """Fake Ollama streaming response body (BytesIO iterates line by line)."""
     return io.BytesIO(b"".join(json.dumps(o).encode("utf-8") + b"\n" for o in objs))
-
-
-def read_events(h):
-    return [json.loads(line) for line in h.wfile.getvalue().decode("utf-8").splitlines() if line]
-
-
-def make_stream_handler(path, body):
-    h = make_handler(path=path, body=body)
-    h.send_response = MagicMock()
-    h.send_header = MagicMock()
-    h.end_headers = MagicMock()
-    return h
 
 
 class StreamingTests(unittest.TestCase):
@@ -597,10 +567,11 @@ class StreamingTests(unittest.TestCase):
         rag = MagicMock()
         rag.retrieve_and_build_prompt.return_value = (
             "p", [{"case_number": "1/2500", "year": 2500, "score": 0.9, "docid": "1", "text": "t"}], {})
-        h = make_stream_handler("/api/generate_naive", {"model": "m", "prompt": "q", "stream": True})
-        h._handle_generate_rag(rag, "Naive RAG")
-        h.send_response.assert_called_once_with(200)
-        events = read_events(h)
+        with patch("server.naive_rag", rag):
+            r = api().post("/api/generate_naive", json={"model": "m", "prompt": "q", "stream": True})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.headers["content-type"].startswith("application/x-ndjson"))
+        events = read_events(r)
         self.assertEqual([e["type"] for e in events], ["meta", "token", "done"])
         self.assertEqual(events[0]["retrieved"][0]["docid"], "1")
         self.assertEqual(events[2]["response"], "ตอบ")
@@ -609,31 +580,58 @@ class StreamingTests(unittest.TestCase):
     @patch("server.ollama_open_stream")
     def test_stream_ollama_down_is_plain_502(self, mock_open):
         mock_open.side_effect = urllib.error.URLError("refused")
-        h = make_stream_handler("/api/generate", {"model": "m", "prompt": "q", "stream": True})
-        h._handle_generate_nonrag()
-        status, obj = h._sent[0]
-        self.assertEqual(status, 502)
-        self.assertIn("ollama serve", obj["error"])
-        h.send_response.assert_not_called()
+        r = api().post("/api/generate", json={"model": "m", "prompt": "q", "stream": True})
+        self.assertEqual(r.status_code, 502)
+        self.assertIn("ollama serve", r.json()["error"])
 
     @patch("server.ollama_open_stream")
     def test_mid_stream_failure_becomes_error_event(self, mock_open):
         mock_open.return_value = (ollama_ndjson({"response": "a"}, {"error": "model crashed"}), 0)
-        h = make_stream_handler("/api/generate", {"model": "m", "prompt": "q", "stream": True})
-        h._handle_generate_nonrag()
-        events = read_events(h)
+        r = api().post("/api/generate", json={"model": "m", "prompt": "q", "stream": True})
+        events = read_events(r)
         self.assertEqual([e["type"] for e in events], ["meta", "token", "error"])
         self.assertIn("model crashed", events[-1]["error"])
 
-    @patch("server.ollama_open_stream")
-    def test_client_disconnect_closes_ollama_stream(self, mock_open):
+    def test_client_disconnect_closes_ollama_stream(self):
         resp = ollama_ndjson({"response": "a"}, {"response": "b"}, {"done": True})
-        mock_open.return_value = (resp, 0)
-        h = make_stream_handler("/api/generate", {"model": "m", "prompt": "q", "stream": True})
-        h.wfile = MagicMock()
-        h.wfile.write.side_effect = ConnectionAbortedError("browser stopped")
-        h._handle_generate_nonrag()  # must not raise
+        events = server.generation_events(resp, "m", 0, {}, "compare_nonrag")
+        self.assertEqual([next(events)["type"], next(events)["type"]], ["meta", "token"])
+        events.close()  # what the response does when the browser goes away
         self.assertTrue(resp.closed)
+
+    def test_response_closes_the_generator_when_it_ends_early(self):
+        closed = []
+
+        def events():
+            try:
+                yield {"type": "token", "text": "a"}
+                yield {"type": "token", "text": "b"}
+            finally:
+                closed.append(True)
+
+        async def read_one_line_then_stop():
+            lines = server._ndjson_lines(events(), None)
+            first = await lines.__anext__()
+            await lines.aclose()
+            return first
+
+        self.assertEqual(json.loads(anyio.run(read_one_line_then_stop)), {"type": "token", "text": "a"})
+        self.assertEqual(closed, [True])
+
+    def test_every_stream_step_runs_as_the_requesting_user(self):
+        seen = []
+
+        def events():
+            seen.append(server._current_user_id.get())
+            yield {"type": "token", "text": "a"}
+            seen.append(server._current_user_id.get())
+
+        async def read_all():
+            return [line async for line in server._ndjson_lines(events(), 42)]
+
+        anyio.run(read_all)
+        self.assertEqual(seen, [42, 42])
+        self.assertIsNone(server._current_user_id.get())
 
 
 class CaseEndpointTests(unittest.TestCase):
@@ -643,57 +641,43 @@ class CaseEndpointTests(unittest.TestCase):
     @patch("server.case_store")
     def test_returns_case(self, mock_store):
         mock_store.get.return_value = {"docid": "123", "case_number": "1/2500", "long_text": "..."}
-        h = make_handler(path="/api/case/123")
-        h.do_GET()
-        status, obj = h._sent[0]
-        self.assertEqual(status, 200)
-        self.assertEqual(obj["case_number"], "1/2500")
+        r = api().get("/api/case/123")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["case_number"], "1/2500")
         mock_store.get.assert_called_once_with("123")
 
     @patch("server.case_store")
     def test_non_numeric_docid_returns_400_without_lookup(self, mock_store):
-        h = make_handler(path="/api/case/..%2F..%2Fserver.py")
-        h.do_GET()
-        status, _ = h._sent[0]
-        self.assertEqual(status, 400)
+        for path in ("/api/case/..%2F..%2Fserver.py", "/api/case/abc", "/api/case/1/2"):
+            with self.subTest(path=path):
+                self.assertEqual(api().get(path).status_code, 400)
         mock_store.get.assert_not_called()
 
     @patch("server.case_store")
     def test_unknown_docid_returns_404(self, mock_store):
         mock_store.get.return_value = None
-        h = make_handler(path="/api/case/999")
-        h.do_GET()
-        status, _ = h._sent[0]
-        self.assertEqual(status, 404)
+        self.assertEqual(api().get("/api/case/999").status_code, 404)
 
     @patch("server.case_store")
     def test_load_failure_returns_500(self, mock_store):
         mock_store.get.side_effect = FileNotFoundError("missing")
-        h = make_handler(path="/api/case/123")
-        h.do_GET()
-        status, obj = h._sent[0]
-        self.assertEqual(status, 500)
-        self.assertIn("missing", obj["error"])
+        r = api().get("/api/case/123")
+        self.assertEqual(r.status_code, 500)
+        self.assertIn("missing", r.json()["error"])
 
 
 class DoPostRoutingTests(unittest.TestCase):
-    def test_routes_advanced_path_to_advanced_rag(self):
-        h = make_handler(path="/api/generate_advanced", body={"model": "m", "prompt": "q"})
-        h._handle_generate_rag = MagicMock()
-        h.do_POST()
-        h._handle_generate_rag.assert_called_once_with(server.advanced_rag, "Advanced RAG")
-
-    def test_routes_modular_path_to_modular_rag(self):
-        h = make_handler(path="/api/generate_modular", body={"model": "m", "prompt": "q"})
-        h._handle_generate_rag = MagicMock()
-        h.do_POST()
-        h._handle_generate_rag.assert_called_once_with(server.modular_rag, "Modular RAG")
+    @patch("server.generate_rag", return_value={"response": "x"})
+    def test_routes_each_card_to_its_rag(self, generate_rag):
+        for path, rag, label in (("/api/generate_naive", "naive_rag", "Naive RAG"),
+                                 ("/api/generate_advanced", "advanced_rag", "Advanced RAG"),
+                                 ("/api/generate_modular", "modular_rag", "Modular RAG")):
+            with self.subTest(path=path):
+                self.assertEqual(api().post(path, json={"model": "m", "prompt": "q"}).status_code, 200)
+                generate_rag.assert_called_with(getattr(server, rag), label, ANY, ANY)
 
     def test_unknown_path_returns_404(self):
-        h = make_handler(path="/api/nope")
-        h.send_error = MagicMock()
-        h.do_POST()
-        h.send_error.assert_called_once_with(404, "Not found")
+        self.assertEqual(api().post("/api/nope", json={}).status_code, 404)
 
 
 if __name__ == "__main__":

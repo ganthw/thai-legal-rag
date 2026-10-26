@@ -167,7 +167,11 @@ chat.py               logic แชท: LLM router ตัดสินใจว่
                         โมดูลเปิด/ปิดได้ (router / decompose / hybrid / rerank; preset Naive/Advanced/Modular)
 db.py                 SQLite (data/app.db): users (PBKDF2), sessions (cookie HttpOnly), compare_runs, chats, chat_messages
 data/app.db           **ข้อมูลผู้ใช้จริง (บัญชี + ประวัติ + แชท) — ห้ามลบ**; สร้างเองตอนรันครั้งแรก
-server.py             dev server: เสิร์ฟ index.html + proxy ไปยัง Ollama local
+server.py             FastAPI app (รันด้วย uvicorn ใน `main()`; เดิมเป็น stdlib http.server จนถึง v1.0.1): เสิร์ฟ index.html + proxy ไปยัง LLM
+                        - route เป็น `def` ธรรมดา → FastAPI รันบน thread pool; NDJSON stream = generator ที่ `_ndjson_lines` ปิดเสมอ
+                          (เบราว์เซอร์กด STOP → ปิด LLM stream/ยกเลิกงาน RunPod + บันทึกคำตอบแชทครึ่งเดียวเป็น stopped)
+                        - error ทุกตัวเป็น JSON `{"error": ...}` (`ApiError`), ปิด /docs /openapi.json, log `[server] <ip> "GET /x HTTP/1.1" 200 -` แบบเดิม
+                        - dependencies: `requirements.txt` (fastapi/starlette/uvicorn pin เวอร์ชัน + httpx สำหรับ tests)
                         - /api/auth/{register,login,logout,me}; ทุก /api/* ยกเว้น auth กับ /api/models ต้องล็อกอิน
                         - /api/history (+ /import, /<id>) = ประวัติหน้าเทียบ ต่อบัญชี
                         - /api/chats, /api/chats/<id>, POST /api/chats/<id>/messages = แชท (NDJSON:
@@ -201,7 +205,7 @@ POST /api/warmup + หน้าเว็บส่ง warmup ทุก 5 นา�
 รัน local ใช้ Ollama เป็น default หรือตั้ง `RAG_LLM_BACKEND=runpod` ใน `.env`
 
 **ก่อน deploy ใช้จริง**: รัน `python -m unittest discover -s tests -v` จากในโฟลเดอร์นี้ก่อนเสมอ
-(125 tests, ~2 วินาที, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
+(131 tests, ~3 วินาที, HTTP tests ใช้ FastAPI TestClient + session cookie จริงบน db ชั่วคราว, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
 stripping, sub-query truncation, case_number dedup, error→HTTP-status mapping) แล้วต่อด้วย manual
 smoke test กับ Ollama จริง: ยิงทั้ง 4 การ์ดด้วยคำถามจริง, เช็ค Thai encoding บน browser, ลองยิง
 Advanced/Modular RAG พร้อมกันหลาย request ดู GPU/CPU contention, และตรวจว่า error message

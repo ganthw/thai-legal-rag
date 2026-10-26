@@ -1,5 +1,5 @@
 """
-Minimal local dev server for the CBR-Chatbot webui.
+Web server for the CBR-Chatbot webui (FastAPI, run by uvicorn).
 
 - Serves the static frontend (index.html).
 - Proxies a couple of small JSON endpoints to a local Ollama instance so the
@@ -67,9 +67,9 @@ root -- see .env.example -- with real environment variables taking precedence):
 Every LLM call is logged to the llm_usage table (user, feature, tokens).
 """
 
+import contextvars
 import json
 import os
-import re
 import sqlite3
 import sys
 import threading
@@ -77,9 +77,13 @@ import time
 import traceback
 import urllib.request
 import urllib.error
-from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import anyio
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 ROOT = Path(__file__).resolve().parent
 
@@ -152,9 +156,6 @@ STATIC_FILES = {
     "/chat.js": ("chat.js", "text/javascript; charset=utf-8"),
     "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8"),
 }
-HISTORY_ITEM_RE = re.compile(r"/api/history/(\d+)")
-CHAT_RE = re.compile(r"/api/chats/(\d+)")
-CHAT_MESSAGES_RE = re.compile(r"/api/chats/(\d+)/messages")
 
 _store = None
 _store_lock = threading.Lock()
@@ -320,13 +321,14 @@ def get_remote_llm():
     return _remote_llm
 
 
-# Who the current request is for (ThreadingHTTPServer: one thread per
-# request), so usage rows get a user without threading it through every call.
-_request_ctx = threading.local()
+# Who the current request is for, so usage rows get a user without threading
+# it through every call. Each LLM route sets it; streamed replies set it again
+# for every step, since those run on whichever pool thread is free.
+_current_user_id = contextvars.ContextVar("current_user_id", default=None)
 
 
 def record_usage(source, model, prompt_tokens, completion_tokens, elapsed_sec=None):
-    user_id = getattr(_request_ctx, "user_id", None)
+    user_id = _current_user_id.get()
     try:
         try:
             get_store().record_llm_usage(user_id, source, model, prompt_tokens, completion_tokens, elapsed_sec)
@@ -852,583 +854,609 @@ class RateLimiter:
 
 auth_limiter = RateLimiter(AUTH_RATE_LIMIT, RATE_WINDOW_SEC)
 llm_limiter = RateLimiter(LLM_RATE_LIMIT, RATE_WINDOW_SEC)
-LLM_PATHS = {"/api/generate", "/api/generate_naive", "/api/generate_advanced", "/api/generate_modular"}
+
+# ---- HTTP layer (FastAPI) ----
+# Routes are plain `def`s, so FastAPI runs each one on its worker thread pool
+# and the blocking Ollama / RunPod / retrieval calls never stall the event loop.
+
+class ApiError(Exception):
+    """Answered as JSON {"error": ..., **extra} with this status -- the shape
+    the page reads every failure from."""
+
+    def __init__(self, status, error, headers=None, **extra):
+        super().__init__(error)
+        self.status = status
+        self.headers = headers
+        self.body = {"error": error, **extra}
 
 
-class Handler(BaseHTTPRequestHandler):
-    # Quiet the default per-request stderr logging noise a bit.
-    def log_message(self, fmt, *args):
-        print("[server]", self._client_ip(), fmt % args)
+# No /docs or /openapi.json: nothing the page needs, and less to probe on a public server.
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
-    def _send_json(self, obj, status=200, headers=None):
-        body = json.dumps(obj).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        for k, v in (headers or {}).items():
-            self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(body)
 
-    def _send_file(self, rel_path, content_type):
-        fp = ROOT / rel_path
-        if not fp.exists():
-            self.send_error(404, "Not found")
+@app.exception_handler(ApiError)
+async def _api_error(request, exc):
+    return JSONResponse(exc.body, status_code=exc.status, headers=exc.headers)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _http_error(request, exc):  # unknown path or method
+    return JSONResponse({"error": "Not found" if exc.status_code == 404 else str(exc.detail)},
+                        status_code=exc.status_code, headers=getattr(exc, "headers", None))
+
+
+def client_ip(request):
+    """The caller's IP. Behind the proxy every connection comes from
+    127.0.0.1, so trust the proxy's X-Forwarded-For (its last entry is
+    the address the proxy itself saw)."""
+    forwarded = request.headers.get("x-forwarded-for", "") if TRUST_PROXY else ""
+    if forwarded.strip():
+        return forwarded.split(",")[-1].strip()
+    return request.client.host if request.client else ""
+
+
+class AccessLog:
+    """One `[server] <ip> "GET /path HTTP/1.1" 200 -` line per request, the
+    same format the old http.server printed (the journal is read that way).
+    Plain ASGI rather than @app.middleware, which would buffer streamed replies."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
             return
-        body = fp.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        self.wfile.write(body)
 
-    def _read_json_body(self):
-        """Parsed JSON body. Raises json.JSONDecodeError (callers answer 400),
-        or ValueError("too large") past MAX_BODY_BYTES."""
-        length = int(self.headers.get("Content-Length", 0))
-        if length > MAX_BODY_BYTES:
-            raise ValueError("request body too large")
-        return json.loads(self.rfile.read(length) or b"{}")
+        async def send_and_log(message):
+            if message["type"] == "http.response.start":
+                query = scope.get("query_string", b"").decode("latin-1")
+                target = scope["path"] + ("?" + query if query else "")
+                print("[server]", client_ip(Request(scope)),
+                      f'"{scope["method"]} {target} HTTP/{scope["http_version"]}" {message["status"]} -')
+            await send(message)
 
-    def _read_object_body(self):
-        """JSON object body, or None after a 400/413 was sent."""
+        await self.app(scope, receive, send_and_log)
+
+
+app.add_middleware(AccessLog)
+
+
+async def json_object(request: Request):
+    """The JSON object body: 400 when it isn't one, 413 past MAX_BODY_BYTES.
+    An empty body counts as {}."""
+    length = request.headers.get("content-length", "")
+    if length.isdigit() and int(length) > MAX_BODY_BYTES:
+        raise ApiError(413, "request body too large")
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > MAX_BODY_BYTES:
+            raise ApiError(413, "request body too large")
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError:  # JSONDecodeError, or bytes that aren't text at all
+        raise ApiError(400, "Invalid JSON body") from None
+    if not isinstance(body, dict):
+        raise ApiError(400, "JSON body must be an object")
+    return body
+
+
+# ---- sessions + limits ----
+def require_user(request: Request):
+    """The logged-in user (from the session cookie), or a 401 -- the page
+    answers it by showing the login screen."""
+    user = get_store().user_for_session(request.cookies.get(SESSION_COOKIE))
+    if user is None:
+        raise ApiError(401, "กรุณาเข้าสู่ระบบ", login_required=True)
+    return user
+
+
+def session_cookie(token, max_age):
+    secure = "; Secure" if SECURE_COOKIE else ""
+    return {"Set-Cookie": f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"}
+
+
+def check_limit(limiter, key):
+    ok, retry_after = limiter.allow(key)
+    if not ok:
+        raise ApiError(429, f"ส่งคำขอถี่เกินไป กรุณารออีก {retry_after} วินาที",
+                       headers={"Retry-After": str(retry_after)})
+
+
+def auth_quota(request: Request):
+    check_limit(auth_limiter, client_ip(request))
+
+
+def llm_quota(user=Depends(require_user)):
+    """require_user, plus the per-user cap on LLM requests."""
+    check_limit(llm_limiter, user["id"])
+    return user
+
+
+def registration_open():
+    if REGISTRATION_CLOSED:
+        raise ApiError(403, "ปิดรับสมัครสมาชิกชั่วคราว กรุณาติดต่อผู้ดูแลระบบ")
+
+
+# ---- NDJSON streaming ----
+_STREAM_END = object()
+
+
+def _next_event(events, user_id):
+    token = _current_user_id.set(user_id)
+    try:
+        return next(events, _STREAM_END)
+    finally:
+        _current_user_id.reset(token)
+
+
+def _close_events(events, user_id):
+    token = _current_user_id.set(user_id)
+    try:
+        events.close()
+    finally:
+        _current_user_id.reset(token)
+
+
+async def _ndjson_lines(events, user_id):
+    """Steps the blocking event generator on the thread pool, one line per
+    event. The finally closes it however the response ends -- also when the
+    browser goes away mid-stream -- so its own cleanup (closing the LLM
+    stream, which cancels the generation; saving a partial chat reply) runs."""
+    try:
+        while (event := await run_in_threadpool(_next_event, events, user_id)) is not _STREAM_END:
+            yield json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n"
+    finally:
+        with anyio.CancelScope(shield=True):
+            await run_in_threadpool(_close_events, events, user_id)
+
+
+class NDJSONResponse(StreamingResponse):
+    """Closes its body as soon as the response ends, not whenever it's
+    garbage-collected: a send to a client that left raises out of the
+    stream without closing the iterator itself."""
+
+    media_type = "application/x-ndjson; charset=utf-8"
+
+    async def __call__(self, scope, receive, send):
         try:
-            body = self._read_json_body()
-        except json.JSONDecodeError:
-            self._send_json({"error": "Invalid JSON body"}, status=400)
-            return None
-        except ValueError as e:
-            self._send_json({"error": str(e)}, status=413)
-            return None
-        if not isinstance(body, dict):
-            self._send_json({"error": "JSON body must be an object"}, status=400)
-            return None
-        return body
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
 
-    # ---- sessions ----
-    def _session_token(self):
-        cookie = SimpleCookie()
-        try:
-            cookie.load(self.headers.get("Cookie", ""))
-        except Exception:  # noqa: BLE001 -- a malformed Cookie header just means "not logged in"
-            return None
-        morsel = cookie.get(SESSION_COOKIE)
-        return morsel.value if morsel else None
 
-    def _current_user(self):
-        return get_store().user_for_session(self._session_token())
+def ndjson_response(events, user_id):
+    return NDJSONResponse(_ndjson_lines(events, user_id), headers={"Cache-Control": "no-cache"})
 
-    def _require_user(self):
-        """The logged-in user, or None after a 401 was sent."""
-        user = self._current_user()
-        if user is None:
-            self._send_json({"error": "กรุณาเข้าสู่ระบบ", "login_required": True}, status=401)
-        return user
 
-    @staticmethod
-    def _session_cookie(token, max_age):
-        secure = "; Secure" if SECURE_COOKIE else ""
-        return {"Set-Cookie": f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"}
+# ---- static files + public routes ----
+def static_file(name, media_type):
+    path = ROOT / name
+    if not path.exists():
+        raise ApiError(404, "Not found")
+    return FileResponse(path, media_type=media_type, headers={"Cache-Control": "no-cache"})
 
-    def _client_ip(self):
-        """The caller's IP. Behind the proxy every connection comes from
-        127.0.0.1, so trust the proxy's X-Forwarded-For (its last entry is
-        the address the proxy itself saw)."""
-        forwarded = self.headers.get("X-Forwarded-For", "") if TRUST_PROXY else ""
-        if forwarded.strip():
-            return forwarded.split(",")[-1].strip()
-        return self.client_address[0]
 
-    def _over_limit(self, limiter, key):
-        """True after a 429 was sent."""
-        ok, retry_after = limiter.allow(key)
-        if not ok:
-            self._send_json({"error": f"ส่งคำขอถี่เกินไป กรุณารออีก {retry_after} วินาที"}, status=429,
-                            headers={"Retry-After": str(retry_after)})
-        return not ok
+@app.get("/")
+@app.get("/index.html")
+def index_page():
+    return static_file("index.html", "text/html; charset=utf-8")
 
-    # ---- GET ----
-    def do_GET(self):
-        path = self.path.split("?", 1)[0]
-        if path in ("/", "/index.html"):
-            self._send_file("index.html", "text/html; charset=utf-8")
-        elif path in STATIC_FILES:
-            self._send_file(*STATIC_FILES[path])
-        elif path == "/api/health":
-            # Public, for uptime checks: 200 when db + index + LLM are all fine, else 503.
-            ok, report = health_report()
-            self._send_json({"ok": ok, **report}, status=200 if ok else 503)
-        elif path == "/api/models":
-            # Public: the status lights poll it before anyone has logged in.
-            try:
-                self._send_json({"models": llm_models()})
-            except (urllib.error.URLError, ConnectionRefusedError) as e:
-                self._send_json(
-                    {"error": f"Cannot reach Ollama at {OLLAMA_HOST}: {e}"},
-                    status=502,
-                )
-        elif path == "/api/auth/config":
-            # Public: the login screen greys out sign-up when it's closed.
-            self._send_json({"registration_open": not REGISTRATION_CLOSED})
-        elif path == "/api/auth/me":
-            user = self._require_user()
-            if user:
-                retrieval_models.warmup_async()  # page opened with a live session
-                self._send_json({"user": user})
-        elif not path.startswith("/api/"):
-            self.send_error(404, "Not found")
+
+def _static_route(name, media_type):
+    def serve():
+        return static_file(name, media_type)
+    return serve
+
+
+for _url, (_name, _media_type) in STATIC_FILES.items():
+    app.add_api_route(_url, _static_route(_name, _media_type), methods=["GET"])
+
+
+@app.get("/api/health")
+def health():
+    # Public, for uptime checks: 200 when db + index + LLM are all fine, else 503.
+    ok, report = health_report()
+    return JSONResponse({"ok": ok, **report}, status_code=200 if ok else 503)
+
+
+@app.get("/api/models")
+def models():
+    # Public: the status lights poll it before anyone has logged in.
+    try:
+        return {"models": llm_models()}
+    except (urllib.error.URLError, ConnectionRefusedError) as e:
+        raise ApiError(502, f"Cannot reach Ollama at {OLLAMA_HOST}: {e}") from None
+
+
+@app.get("/api/auth/config")
+def auth_config():
+    # Public: the login screen greys out sign-up when it's closed.
+    return {"registration_open": not REGISTRATION_CLOSED}
+
+
+# ---- accounts ----
+def start_session(user):
+    token = get_store().create_session(user["id"])
+    retrieval_models.warmup_async()
+    return JSONResponse({"user": user}, headers=session_cookie(token, db.SESSION_TTL_SEC))
+
+
+@app.post("/api/auth/register", dependencies=[Depends(auth_quota), Depends(registration_open)])
+def register(body=Depends(json_object)):
+    try:
+        user = get_store().create_user(body.get("username"), body.get("password"))
+    except ValueError as e:
+        raise ApiError(400, str(e)) from None
+    return start_session(user)
+
+
+@app.post("/api/auth/login", dependencies=[Depends(auth_quota)])
+def login(body=Depends(json_object)):
+    user = get_store().verify_user(body.get("username"), body.get("password"))
+    if user is None:
+        raise ApiError(401, "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")
+    return start_session(user)
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request):
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        get_store().delete_session(token)
+    return JSONResponse({"ok": True}, headers=session_cookie("", 0))
+
+
+@app.get("/api/auth/me")
+def me(user=Depends(require_user)):
+    retrieval_models.warmup_async()  # page opened with a live session
+    return {"user": user}
+
+
+@app.post("/api/warmup")
+def warmup(_user=Depends(require_user)):
+    # The page pings this every few minutes while someone is actively
+    # using it, so the GPU worker stays warm between their questions.
+    retrieval_models.warmup_async()
+    return {"ok": True}
+
+
+@app.get("/api/ps")
+def ollama_ps(_user=Depends(require_user)):
+    if LLM_BACKEND == "runpod":
+        return {"models": []}  # Ollama-only view; nothing loads locally
+    try:
+        return ollama_request("/api/ps")
+    except (urllib.error.URLError, ConnectionRefusedError) as e:
+        raise ApiError(502, str(e)) from None
+
+
+@app.get("/api/case/{docid:path}")
+def case(docid: str, _user=Depends(require_user)):
+    # docids are numeric; anything else never reaches the filesystem lookup
+    if not docid.isdigit():
+        raise ApiError(400, "invalid docid")
+    try:
+        found = case_store.get(docid)
+    except Exception as e:  # noqa: BLE001 -- e.g. judgments_json/ file missing
+        traceback.print_exc()
+        raise ApiError(500, f"Failed to load case {docid}: {e}") from None
+    if found is None:
+        raise ApiError(404, f"case {docid} not found")
+    return found
+
+
+# ---- comparison history ----
+def parse_run(raw):
+    """A comparison run from the webui, or ValueError. `ts` is optional
+    (seconds); imported runs keep their original time."""
+    if not isinstance(raw, dict):
+        raise ValueError("run must be an object")
+    model, prompt, results = raw.get("model"), raw.get("prompt"), raw.get("results")
+    if not isinstance(model, str) or not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("run needs model and prompt")
+    if not isinstance(results, dict):
+        raise ValueError("run.results must be an object")
+    filters = raw.get("filters")
+    if filters is not None and not isinstance(filters, dict):
+        raise ValueError("run.filters must be an object")
+    ts = raw.get("ts")
+    if ts is not None and (isinstance(ts, bool) or not isinstance(ts, (int, float))):
+        raise ValueError("run.ts must be a number")
+    return {"model": model, "prompt": prompt, "results": results, "filters": filters}, ts
+
+
+@app.get("/api/history")
+def history_list(user=Depends(require_user)):
+    return {"runs": get_store().list_compare_runs(user["id"])}
+
+
+@app.post("/api/history")
+def history_add(user=Depends(require_user), body=Depends(json_object)):
+    try:
+        run, ts = parse_run(body)
+    except ValueError as e:
+        raise ApiError(400, str(e)) from None
+    return {"id": get_store().add_compare_run(user["id"], run, ts=ts)}
+
+
+@app.post("/api/history/import")
+def history_import(user=Depends(require_user), body=Depends(json_object)):
+    """Moves runs saved in the browser (before accounts existed) into this
+    account. All-or-nothing: one bad entry rejects the batch."""
+    raw_runs = body.get("runs")
+    if not isinstance(raw_runs, list):
+        raise ApiError(400, "runs must be a list")
+    try:
+        parsed = [parse_run(r) for r in raw_runs]
+    except ValueError as e:
+        raise ApiError(400, str(e)) from None
+    store = get_store()
+    for run, ts in parsed:
+        store.add_compare_run(user["id"], run, ts=ts)
+    return {"imported": len(parsed)}
+
+
+@app.delete("/api/history")
+def history_clear(user=Depends(require_user)):
+    get_store().clear_compare_runs(user["id"])
+    return {"ok": True}
+
+
+@app.delete("/api/history/{run_id:int}")
+def history_delete(run_id: int, user=Depends(require_user)):
+    if not get_store().delete_compare_run(user["id"], run_id):
+        raise ApiError(404, "not found")
+    return {"ok": True}
+
+
+# ---- chats ----
+@app.get("/api/chats")
+def chats_list(user=Depends(require_user)):
+    return {"chats": get_store().list_chats(user["id"])}
+
+
+@app.post("/api/chats")
+def chat_create(user=Depends(require_user), body=Depends(json_object)):
+    settings = body.get("settings")
+    if settings is not None and not isinstance(settings, dict):
+        raise ApiError(400, "settings must be an object")
+    return {"chat": get_store().create_chat(user["id"], chat_mod.NEW_CHAT_TITLE, settings)}
+
+
+@app.get("/api/chats/{chat_id:int}")
+def chat_get(chat_id: int, user=Depends(require_user)):
+    found = get_store().get_chat(user["id"], chat_id)
+    if found is None:
+        raise ApiError(404, "chat not found")
+    return {"chat": found}
+
+
+@app.patch("/api/chats/{chat_id:int}")
+def chat_update(chat_id: int, user=Depends(require_user), body=Depends(json_object)):
+    title = body.get("title")
+    if title is not None and (not isinstance(title, str) or not title.strip()):
+        raise ApiError(400, "title must be a non-empty string")
+    settings = body.get("settings")
+    if settings is not None and not isinstance(settings, dict):
+        raise ApiError(400, "settings must be an object")
+    if not get_store().update_chat(user["id"], chat_id, title=title.strip() if title else None, settings=settings):
+        raise ApiError(404, "chat not found")
+    return {"ok": True}
+
+
+@app.delete("/api/chats/{chat_id:int}")
+def chat_delete(chat_id: int, user=Depends(require_user)):
+    if not get_store().delete_chat(user["id"], chat_id):
+        raise ApiError(404, "not found")
+    return {"ok": True}
+
+
+@app.post("/api/chats/{chat_id:int}/messages")
+def chat_message(chat_id: int, user=Depends(llm_quota), body=Depends(json_object)):
+    _current_user_id.set(user["id"])
+    store = get_store()
+    chat = store.get_chat(user["id"], chat_id)
+    if chat is None:
+        raise ApiError(404, "chat not found")
+    content = body.get("content").strip() if isinstance(body.get("content"), str) else ""
+    model = body.get("model").strip() if isinstance(body.get("model"), str) else ""
+    if not content or not model:
+        raise ApiError(400, "model and content are required")
+    try:
+        filters = parse_filters(body.get("filters"))
+        modules = chat_mod.parse_modules(body.get("modules"))
+    except ValueError as e:
+        raise ApiError(400, str(e)) from None
+
+    history = chat["messages"]
+    title = None
+    if not history and chat["title"] == chat_mod.NEW_CHAT_TITLE:
+        title = chat_mod.title_from(content)
+    store.update_chat(user["id"], chat_id, title=title,
+                      settings={"model": model, "modules": modules, "filters": filters})
+    user_msg = store.add_message(chat_id, "user", content)
+    return ndjson_response(chat_reply_events(chat_id, content, model, modules, filters, history, user_msg, title),
+                           user["id"])
+
+
+def chat_reply_events(chat_id, content, model, modules, filters, history, user_msg, title):
+    """NDJSON events: user_message, route, retrieval (when it searched),
+    token..., then done with the saved assistant message -- or error.
+    Whatever happens, the (possibly partial) reply is saved so the chat
+    stays whole; a browser that leaves mid-reply closes this generator,
+    which saves what was written so far as stopped."""
+    meta = {"model": model, "modules": modules, "filters": filters}
+    parts = []
+    t0 = time.time()
+    try:
+        yield {"type": "user_message", "message": user_msg, "title": title}
+
+        decision = chat_mod.route(content, history, model,
+                                  lambda m, p: llm_generate_json(m, p, "chat_router"),
+                                  enabled=modules["router"])
+        meta["route"] = decision
+        meta["route_elapsed_sec"] = round(time.time() - t0, 2)
+        yield {"type": "route", **decision, "elapsed_sec": meta["route_elapsed_sec"]}
+
+        if decision["need_retrieval"]:
+            t1 = time.time()
+            queries = [decision["query"]]
+            if modules["decompose"]:
+                queries = modular_rag._decompose(decision["query"], model)
+                meta["sub_queries"] = queries
+            found = chat_mod.retrieve(queries, modules, filters["top_k"] or chat_mod.DEFAULT_TOP_K,
+                                      year_range_of(filters), retrieval_models)
+            passages = [chat_mod.passage_record(p) for p in found]
+            meta["passages"] = passages
+            meta["retrieved"] = display_sources(passages)
+            meta["retrieval_elapsed_sec"] = round(time.time() - t1, 2)
+            yield {"type": "retrieval", "retrieved": meta["retrieved"], "sub_queries": meta.get("sub_queries"),
+                   "retrieval_elapsed_sec": meta["retrieval_elapsed_sec"]}
+            prompt = chat_mod.build_prompt(content, history, passages, searched=True)
         else:
-            user = self._require_user()
-            if user is None:
-                return
-            m = CHAT_RE.fullmatch(path)
-            if path == "/api/ps":
-                if LLM_BACKEND == "runpod":
-                    self._send_json({"models": []})  # Ollama-only view; nothing loads locally
-                    return
-                try:
-                    self._send_json(ollama_request("/api/ps"))
-                except (urllib.error.URLError, ConnectionRefusedError) as e:
-                    self._send_json({"error": str(e)}, status=502)
-            elif path.startswith("/api/case/"):
-                self._handle_case(path[len("/api/case/"):])
-            elif path == "/api/history":
-                self._send_json({"runs": get_store().list_compare_runs(user["id"])})
-            elif path == "/api/chats":
-                self._send_json({"chats": get_store().list_chats(user["id"])})
-            elif m:
-                chat = get_store().get_chat(user["id"], int(m.group(1)))
-                if chat is None:
-                    self._send_json({"error": "chat not found"}, status=404)
+            passages = chat_mod.latest_passages(history)
+            if passages:
+                meta["reused_sources"] = display_sources(passages)
+            prompt = chat_mod.build_prompt(content, history, passages, searched=False)
+
+        resp, t_gen = llm_open_stream(model, prompt)
+        with resp:
+            for kind, payload in iter_llm_stream(resp, model, t_gen, "chat"):
+                if kind == "token":
+                    parts.append(payload)
+                    yield {"type": "token", "text": payload}
                 else:
-                    self._send_json({"chat": chat})
-            else:
-                self.send_error(404, "Not found")
+                    meta.update({k: payload[k] for k in ("elapsed_sec", "tokens_per_sec", "eval_count")})
+    except GeneratorExit:
+        print("[server] chat client disconnected; reply saved as stopped")
+        meta.update(stopped=True, error="หยุดการสร้างคำตอบแล้ว", total_elapsed_sec=round(time.time() - t0, 2))
+        get_store().add_message(chat_id, "assistant", "".join(parts), meta)
+        raise
+    except urllib.error.HTTPError as e:
+        meta["error"] = f"Ollama returned {e.code}: {e.read().decode('utf-8', 'ignore')}"
+    except (urllib.error.URLError, ConnectionRefusedError, RemoteModelError) as e:
+        meta["error"] = llm_unreachable_message(e)
+    except Exception as e:  # noqa: BLE001 -- the 200 is already sent, report in-band
+        traceback.print_exc()
+        meta["error"] = str(e)
 
-    def _handle_case(self, docid):
-        # docids are numeric; anything else never reaches the filesystem lookup
-        if not docid.isdigit():
-            self._send_json({"error": "invalid docid"}, status=400)
-            return
-        try:
-            case = case_store.get(docid)
-        except Exception as e:  # noqa: BLE001 -- e.g. judgments_json/ file missing
-            traceback.print_exc()
-            self._send_json({"error": f"Failed to load case {docid}: {e}"}, status=500)
-            return
-        if case is None:
-            self._send_json({"error": f"case {docid} not found"}, status=404)
-            return
-        self._send_json(case)
+    meta["total_elapsed_sec"] = round(time.time() - t0, 2)
+    saved = get_store().add_message(chat_id, "assistant", "".join(parts), meta)
+    if meta.get("error"):
+        yield {"type": "error", "error": meta["error"], "message": saved}
+    else:
+        yield {"type": "done", "message": saved}
 
-    # ---- POST ----
-    def do_POST(self):
-        path = self.path.split("?", 1)[0]
-        _request_ctx.user_id = None
-        if path in ("/api/auth/register", "/api/auth/login"):
-            if self._over_limit(auth_limiter, self._client_ip()):
-                return
-            if path.endswith("register") and REGISTRATION_CLOSED:
-                self._send_json({"error": "ปิดรับสมัครสมาชิกชั่วคราว กรุณาติดต่อผู้ดูแลระบบ"}, status=403)
-                return
-            self._handle_auth(register=path.endswith("register"))
-            return
-        if path == "/api/auth/logout":
-            token = self._session_token()
-            if token:
-                get_store().delete_session(token)
-            self._send_json({"ok": True}, headers=self._session_cookie("", 0))
-            return
-        if not path.startswith("/api/"):
-            self.send_error(404, "Not found")
-            return
-        user = self._require_user()
-        if user is None:
-            return
-        _request_ctx.user_id = user["id"]
-        m = CHAT_MESSAGES_RE.fullmatch(path)
-        if (path in LLM_PATHS or m) and self._over_limit(llm_limiter, user["id"]):
-            return
-        if path == "/api/warmup":
-            # The page pings this every few minutes while someone is actively
-            # using it, so the GPU worker stays warm between their questions.
-            retrieval_models.warmup_async()
-            self._send_json({"ok": True})
-        elif path == "/api/generate":
-            self._handle_generate_nonrag()
-        elif path == "/api/generate_naive":
-            self._handle_generate_rag(naive_rag, "Naive RAG")
-        elif path == "/api/generate_advanced":
-            self._handle_generate_rag(advanced_rag, "Advanced RAG")
-        elif path == "/api/generate_modular":
-            self._handle_generate_rag(modular_rag, "Modular RAG")
-        elif path == "/api/history":
-            self._handle_history_add(user)
-        elif path == "/api/history/import":
-            self._handle_history_import(user)
-        elif path == "/api/chats":
-            self._handle_chat_create(user)
-        elif m:
-            self._handle_chat_message(user, int(m.group(1)))
-        else:
-            self.send_error(404, "Not found")
 
-    # ---- PATCH / DELETE ----
-    def do_PATCH(self):
-        path = self.path.split("?", 1)[0]
-        m = CHAT_RE.fullmatch(path)
-        if not m:
-            self.send_error(404, "Not found")
-            return
-        user = self._require_user()
-        if user is None:
-            return
-        body = self._read_object_body()
-        if body is None:
-            return
-        title = body.get("title")
-        if title is not None and (not isinstance(title, str) or not title.strip()):
-            self._send_json({"error": "title must be a non-empty string"}, status=400)
-            return
-        settings = body.get("settings")
-        if settings is not None and not isinstance(settings, dict):
-            self._send_json({"error": "settings must be an object"}, status=400)
-            return
-        if not get_store().update_chat(user["id"], int(m.group(1)), title=title.strip() if title else None,
-                                       settings=settings):
-            self._send_json({"error": "chat not found"}, status=404)
-            return
-        self._send_json({"ok": True})
+# ---- the four comparison cards ----
+def generate_args(body):
+    """(model, prompt, stream, filters) from a card's POST body, or a 400."""
+    model = body.get("model").strip() if isinstance(body.get("model"), str) else ""
+    prompt = body.get("prompt").strip() if isinstance(body.get("prompt"), str) else ""
+    if not model or not prompt:
+        raise ApiError(400, "model and prompt are required")
+    try:
+        filters = parse_filters(body.get("filters"))
+    except ValueError as e:
+        raise ApiError(400, str(e)) from None
+    return model, prompt, bool(body.get("stream")), filters
 
-    def do_DELETE(self):
-        path = self.path.split("?", 1)[0]
-        hm, cm = HISTORY_ITEM_RE.fullmatch(path), CHAT_RE.fullmatch(path)
-        if path != "/api/history" and not hm and not cm:
-            self.send_error(404, "Not found")
-            return
-        user = self._require_user()
-        if user is None:
-            return
-        store = get_store()
-        if path == "/api/history":
-            store.clear_compare_runs(user["id"])
-            ok = True
-        elif hm:
-            ok = store.delete_compare_run(user["id"], int(hm.group(1)))
-        else:
-            ok = store.delete_chat(user["id"], int(cm.group(1)))
-        if ok:
-            self._send_json({"ok": True})
-        else:
-            self._send_json({"error": "not found"}, status=404)
 
-    # ---- accounts ----
-    def _handle_auth(self, register):
-        body = self._read_object_body()
-        if body is None:
-            return
-        store = get_store()
-        if register:
-            try:
-                user = store.create_user(body.get("username"), body.get("password"))
-            except ValueError as e:
-                self._send_json({"error": str(e)}, status=400)
-                return
-        else:
-            user = store.verify_user(body.get("username"), body.get("password"))
-            if user is None:
-                self._send_json({"error": "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"}, status=401)
-                return
-        token = store.create_session(user["id"])
-        retrieval_models.warmup_async()
-        self._send_json({"user": user}, headers=self._session_cookie(token, db.SESSION_TTL_SEC))
+@app.post("/api/generate")
+def generate_nonrag(user=Depends(llm_quota), body=Depends(json_object)):
+    _current_user_id.set(user["id"])
+    model, prompt, stream, _filters = generate_args(body)  # filters only steer retrieval
+    return generate(model, prompt, stream, {}, "compare_nonrag", user["id"])
 
-    # ---- comparison history ----
-    @staticmethod
-    def _parse_run(raw):
-        """A comparison run from the webui, or ValueError. `ts` is optional
-        (seconds); imported runs keep their original time."""
-        if not isinstance(raw, dict):
-            raise ValueError("run must be an object")
-        model, prompt, results = raw.get("model"), raw.get("prompt"), raw.get("results")
-        if not isinstance(model, str) or not isinstance(prompt, str) or not prompt.strip():
-            raise ValueError("run needs model and prompt")
-        if not isinstance(results, dict):
-            raise ValueError("run.results must be an object")
-        filters = raw.get("filters")
-        if filters is not None and not isinstance(filters, dict):
-            raise ValueError("run.filters must be an object")
-        ts = raw.get("ts")
-        if ts is not None and (isinstance(ts, bool) or not isinstance(ts, (int, float))):
-            raise ValueError("run.ts must be a number")
-        return {"model": model, "prompt": prompt, "results": results, "filters": filters}, ts
 
-    def _handle_history_add(self, user):
-        body = self._read_object_body()
-        if body is None:
-            return
-        try:
-            run, ts = self._parse_run(body)
-        except ValueError as e:
-            self._send_json({"error": str(e)}, status=400)
-            return
-        self._send_json({"id": get_store().add_compare_run(user["id"], run, ts=ts)})
+@app.post("/api/generate_naive")
+def generate_naive(user=Depends(llm_quota), body=Depends(json_object)):
+    return generate_rag(naive_rag, "Naive RAG", user, body)
 
-    def _handle_history_import(self, user):
-        """Moves runs saved in the browser (before accounts existed) into this
-        account. All-or-nothing: one bad entry rejects the batch."""
-        body = self._read_object_body()
-        if body is None:
-            return
-        raw_runs = body.get("runs")
-        if not isinstance(raw_runs, list):
-            self._send_json({"error": "runs must be a list"}, status=400)
-            return
-        try:
-            parsed = [self._parse_run(r) for r in raw_runs]
-        except ValueError as e:
-            self._send_json({"error": str(e)}, status=400)
-            return
-        store = get_store()
-        for run, ts in parsed:
-            store.add_compare_run(user["id"], run, ts=ts)
-        self._send_json({"imported": len(parsed)})
 
-    # ---- chats ----
-    def _handle_chat_create(self, user):
-        body = self._read_object_body()
-        if body is None:
-            return
-        settings = body.get("settings")
-        if settings is not None and not isinstance(settings, dict):
-            self._send_json({"error": "settings must be an object"}, status=400)
-            return
-        self._send_json({"chat": get_store().create_chat(user["id"], chat_mod.NEW_CHAT_TITLE, settings)})
+@app.post("/api/generate_advanced")
+def generate_advanced(user=Depends(llm_quota), body=Depends(json_object)):
+    return generate_rag(advanced_rag, "Advanced RAG", user, body)
 
-    def _handle_chat_message(self, user, chat_id):
-        store = get_store()
-        chat = store.get_chat(user["id"], chat_id)
-        if chat is None:
-            self._send_json({"error": "chat not found"}, status=404)
-            return
-        body = self._read_object_body()
-        if body is None:
-            return
-        content = body.get("content").strip() if isinstance(body.get("content"), str) else ""
-        model = body.get("model").strip() if isinstance(body.get("model"), str) else ""
-        if not content or not model:
-            self._send_json({"error": "model and content are required"}, status=400)
-            return
-        try:
-            filters = parse_filters(body.get("filters"))
-            modules = chat_mod.parse_modules(body.get("modules"))
-        except ValueError as e:
-            self._send_json({"error": str(e)}, status=400)
-            return
 
-        history = chat["messages"]
-        title = None
-        if not history and chat["title"] == chat_mod.NEW_CHAT_TITLE:
-            title = chat_mod.title_from(content)
-        store.update_chat(user["id"], chat_id, title=title,
-                          settings={"model": model, "modules": modules, "filters": filters})
-        user_msg = store.add_message(chat_id, "user", content)
-        self._stream_chat_reply(chat_id, content, model, modules, filters, history, user_msg, title)
+@app.post("/api/generate_modular")
+def generate_modular(user=Depends(llm_quota), body=Depends(json_object)):
+    return generate_rag(modular_rag, "Modular RAG", user, body)
 
-    def _stream_chat_reply(self, chat_id, content, model, modules, filters, history, user_msg, title):
-        """NDJSON: user_message, route, retrieval (when it searched), token...,
-        then done with the saved assistant message -- or error. Whatever
-        happens, the (possibly partial) reply is saved so the chat stays whole."""
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
 
-        meta = {"model": model, "modules": modules, "filters": filters}
-        parts = []
-        disconnected = False
+def generate_rag(rag, label, user, body):
+    _current_user_id.set(user["id"])
+    model, question, stream, filters = generate_args(body)
+    try:
         t0 = time.time()
-        try:
-            self._send_event({"type": "user_message", "message": user_msg, "title": title})
+        prompt, passages, extra = rag.retrieve_and_build_prompt(question, model, filters)
+        retrieval_elapsed = time.time() - t0
+    except Exception as e:  # noqa: BLE001
+        raise ApiError(502, str(e)) from None
 
-            decision = chat_mod.route(content, history, model,
-                                      lambda m, p: llm_generate_json(m, p, "chat_router"),
-                                      enabled=modules["router"])
-            meta["route"] = decision
-            meta["route_elapsed_sec"] = round(time.time() - t0, 2)
-            self._send_event({"type": "route", **decision, "elapsed_sec": meta["route_elapsed_sec"]})
+    meta = {"retrieval_elapsed_sec": round(retrieval_elapsed, 2), "retrieved": display_sources(passages), "label": label,
+            "filters": filters}
+    meta.update(extra)
+    return generate(model, prompt, stream, meta, "compare_" + label.split()[0].lower(), user["id"])
 
-            if decision["need_retrieval"]:
-                t1 = time.time()
-                queries = [decision["query"]]
-                if modules["decompose"]:
-                    queries = modular_rag._decompose(decision["query"], model)
-                    meta["sub_queries"] = queries
-                found = chat_mod.retrieve(queries, modules, filters["top_k"] or chat_mod.DEFAULT_TOP_K,
-                                          year_range_of(filters), retrieval_models)
-                passages = [chat_mod.passage_record(p) for p in found]
-                meta["passages"] = passages
-                meta["retrieved"] = display_sources(passages)
-                meta["retrieval_elapsed_sec"] = round(time.time() - t1, 2)
-                self._send_event({"type": "retrieval", "retrieved": meta["retrieved"],
-                                  "sub_queries": meta.get("sub_queries"),
-                                  "retrieval_elapsed_sec": meta["retrieval_elapsed_sec"]})
-                prompt = chat_mod.build_prompt(content, history, passages, searched=True)
-            else:
-                passages = chat_mod.latest_passages(history)
-                if passages:
-                    meta["reused_sources"] = display_sources(passages)
-                prompt = chat_mod.build_prompt(content, history, passages, searched=False)
 
-            resp, t_gen = llm_open_stream(model, prompt)
-            with resp:
-                for kind, payload in iter_llm_stream(resp, model, t_gen, "chat"):
-                    if kind == "token":
-                        parts.append(payload)
-                        self._send_event({"type": "token", "text": payload})
-                    else:
-                        meta.update({k: payload[k] for k in ("elapsed_sec", "tokens_per_sec", "eval_count")})
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            print("[server] chat client disconnected; reply saved as stopped")
-            meta["stopped"] = True
-            meta["error"] = "หยุดการสร้างคำตอบแล้ว"
-            disconnected = True
-        except urllib.error.HTTPError as e:
-            meta["error"] = f"Ollama returned {e.code}: {e.read().decode('utf-8', 'ignore')}"
-        except (urllib.error.URLError, ConnectionRefusedError, RemoteModelError) as e:
-            meta["error"] = llm_unreachable_message(e)
-        except Exception as e:  # noqa: BLE001 -- headers are already sent, report in-band
-            traceback.print_exc()
-            meta["error"] = str(e)
+def generate(model, prompt, stream, meta, source, user_id):
+    """One JSON object, or (stream=True) NDJSON events -- meta, token...,
+    done -- where `done` has the same shape as the one-shot response.
+    Failing to reach the LLM is still a plain 502 JSON error in both modes,
+    since it happens before streaming starts."""
+    try:
+        if stream:
+            resp, t0 = llm_open_stream(model, prompt)
+        else:
+            gen = llm_generate(model, prompt, source)
+    except urllib.error.HTTPError as e:
+        raise ApiError(502, f"Ollama returned {e.code}: {e.read().decode('utf-8', 'ignore')}") from None
+    except (urllib.error.URLError, ConnectionRefusedError, RemoteModelError) as e:
+        raise ApiError(502, llm_unreachable_message(e)) from None
 
-        meta["total_elapsed_sec"] = round(time.time() - t0, 2)
-        saved = get_store().add_message(chat_id, "assistant", "".join(parts), meta)
-        if disconnected:
-            return
-        try:
-            if meta.get("error"):
-                self._send_event({"type": "error", "error": meta["error"], "message": saved})
-            else:
-                self._send_event({"type": "done", "message": saved})
-        except OSError:
-            pass
+    if not stream:
+        gen.update(meta)
+        return gen
+    return ndjson_response(generation_events(resp, model, t0, meta, source), user_id)
 
-    def _read_generate_body(self):
-        """(model, prompt, stream, filters) from the POST body, or None after a 400 was sent."""
-        body = self._read_object_body()
-        if body is None:
-            return None
-        model = body.get("model").strip() if isinstance(body.get("model"), str) else ""
-        prompt = body.get("prompt").strip() if isinstance(body.get("prompt"), str) else ""
-        if not model or not prompt:
-            self._send_json({"error": "model and prompt are required"}, status=400)
-            return None
-        try:
-            filters = parse_filters(body.get("filters"))
-        except ValueError as e:
-            self._send_json({"error": str(e)}, status=400)
-            return None
-        return model, prompt, bool(body.get("stream")), filters
 
-    def _handle_generate_nonrag(self):
-        parsed = self._read_generate_body()
-        if parsed is None:
-            return
-        model, prompt, stream, _filters = parsed  # filters only steer retrieval
-        self._generate(model, prompt, stream, {}, source="compare_nonrag")
-
-    def _handle_generate_rag(self, rag, label):
-        parsed = self._read_generate_body()
-        if parsed is None:
-            return
-        model, question, stream, filters = parsed
-
-        try:
-            t0 = time.time()
-            prompt, passages, extra = rag.retrieve_and_build_prompt(question, model, filters)
-            retrieval_elapsed = time.time() - t0
-        except Exception as e:  # noqa: BLE001
-            self._send_json({"error": str(e)}, status=502)
-            return
-
-        meta = {"retrieval_elapsed_sec": round(retrieval_elapsed, 2), "retrieved": display_sources(passages), "label": label,
-                "filters": filters}
-        meta.update(extra)
-        self._generate(model, prompt, stream, meta, source="compare_" + label.split()[0].lower())
-
-    def _generate(self, model, prompt, stream, meta, source):
-        """Generate and respond: one JSON object, or (stream=True) NDJSON
-        events -- meta, token..., done -- where `done` has the same shape as
-        the one-shot response. Failing to reach Ollama is still a plain 502
-        JSON error in both modes, since it happens before streaming starts."""
-        try:
-            if stream:
-                resp, t0 = llm_open_stream(model, prompt)
-            else:
-                gen = llm_generate(model, prompt, source)
-        except urllib.error.HTTPError as e:
-            self._send_json(
-                {"error": f"Ollama returned {e.code}: {e.read().decode('utf-8', 'ignore')}"},
-                status=502,
-            )
-            return
-        except (urllib.error.URLError, ConnectionRefusedError, RemoteModelError) as e:
-            self._send_json({"error": llm_unreachable_message(e)}, status=502)
-            return
-
-        if not stream:
-            gen.update(meta)
-            self._send_json(gen)
-            return
-        self._stream_generation(resp, model, t0, meta, source)
-
-    def _send_event(self, obj):
-        self.wfile.write(json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n")
-        self.wfile.flush()
-
-    def _stream_generation(self, resp, model, t0, meta, source):
-        # HTTP/1.0 response with no Content-Length: the body ends when the
-        # connection closes, so no chunked encoding is needed.
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        try:
-            with resp:
-                self._send_event({"type": "meta", **meta})
-                for kind, payload in iter_llm_stream(resp, model, t0, source):
-                    if kind == "token":
-                        self._send_event({"type": "token", "text": payload})
-                    else:
-                        payload.update(meta)
-                        self._send_event({"type": "done", **payload})
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            # Browser hit Stop / closed the tab; leaving `with resp` closed the
-            # Ollama connection, which cancels the generation there too.
-            print("[server] client disconnected mid-stream; generation cancelled")
-        except Exception as e:  # noqa: BLE001 -- headers are already sent, report in-band
-            traceback.print_exc()
-            try:
-                self._send_event({"type": "error", "error": str(e)})
-            except OSError:
-                pass
+def generation_events(resp, model, t0, meta, source):
+    """Closing this generator (the browser hit Stop / closed the tab) leaves
+    `with resp`, which closes the LLM connection and cancels the generation."""
+    try:
+        with resp:
+            yield {"type": "meta", **meta}
+            for kind, payload in iter_llm_stream(resp, model, t0, source):
+                if kind == "token":
+                    yield {"type": "token", "text": payload}
+                else:
+                    payload.update(meta)
+                    yield {"type": "done", **payload}
+    except GeneratorExit:
+        print("[server] client disconnected mid-stream; generation cancelled")
+        raise
+    except Exception as e:  # noqa: BLE001 -- the 200 is already sent, report in-band
+        traceback.print_exc()
+        yield {"type": "error", "error": str(e)}
 
 
 def main():
+    import uvicorn
+
     if retrieval_models.remote:
         # Index-only loading (no models) -- do it now so the first search doesn't wait.
         threading.Thread(target=retrieval_models.ensure_loaded, daemon=True).start()
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"Serving {ROOT / 'index.html'} at http://{HOST}:{PORT}/")
     if LLM_BACKEND == "runpod":
         print(f"LLM: {REMOTE_LLM_MODEL} on the RunPod worker (RAG_LLM_BACKEND=runpod)")
     else:
         print(f"Proxying Ollama at {OLLAMA_HOST}, num_ctx={NUM_CTX} (make sure `ollama serve` is running)")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    # AccessLog replaces uvicorn's own log; client_ip() handles X-Forwarded-For (RAG_TRUST_PROXY).
+    uvicorn.run(app, host=HOST, port=PORT, access_log=False, proxy_headers=False, server_header=False)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,14 @@
 เวอร์ชันของเว็บ Thai Legal RAG (ตาม semver: MAJOR.MINOR.PATCH)
 แต่ละเวอร์ชันที่ปล่อยใช้มี commit "Release version X.Y.Z" + git tag `vX.Y.Z`
 
+## 1.1.0 — ยังไม่ปล่อย (branch `feat/fastapi`)
+
+- backend เปลี่ยนจาก stdlib `http.server` เป็น **FastAPI + uvicorn** — API, หน้าเว็บ และพฤติกรรมเหมือนเดิมทุกอย่าง
+  (ชั้น HTTP เขียนใหม่ใน `server.py`; logic RAG/แชท/DB ใช้ของเดิม) — เตรียมโครงสำหรับอัปโหลดไฟล์และงานเบื้องหลังใน 2.0.0
+- กด STOP แล้วยกเลิกงานบน LLM ทันที + บันทึกคำตอบแชทครึ่งเดียวเป็น "หยุดแล้ว" (เหมือนเดิม แต่ทำผ่าน generator ที่ปิดเสมอ)
+- ไม่เปิด /docs /openapi.json บนเว็บจริง, error ทุกตัวเป็น JSON
+- `rag_webapp/requirements.txt` (pin fastapi/starlette/uvicorn); tests 131 ตัว ใช้ TestClient
+
 ## 1.0.1 — 2026-10-26
 
 - backup `app.db` บนเซิร์ฟเวอร์ทุกวัน 03:30 (`rag_webapp/backup_db.py` + systemd timer, เก็บ 14 ชุด)

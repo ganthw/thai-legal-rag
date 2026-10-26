@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ["RAG_ENV_FILE"] = os.devnull  # ignore the developer's .env (RunPod settings)
 import db  # noqa: E402
 import server  # noqa: E402
-from test_server import make_handler  # noqa: E402
+from test_server import api  # noqa: E402
 
 GEN = {"response": "คำตอบ", "model": "typhoon", "elapsed_sec": 1.5, "tokens_per_sec": 20.0,
        "eval_count": 30, "prompt_eval_count": 900}
@@ -64,8 +64,7 @@ class UsageStoreTestCase(unittest.TestCase):
         old_store, server._store = server._store, self.store
         self.addCleanup(setattr, server, "_store", old_store)
         self.user = self.store.create_user("alice", "secret1")
-        server._request_ctx.user_id = self.user["id"]
-        self.addCleanup(setattr, server._request_ctx, "user_id", None)
+        self.addCleanup(server._current_user_id.reset, server._current_user_id.set(self.user["id"]))
 
 
 class UsageSummaryTests(UsageStoreTestCase):
@@ -152,27 +151,23 @@ class RunPodBackendTests(UsageStoreTestCase):
 
     def test_unreachable_endpoint_is_a_502(self):
         self.llm.generate.side_effect = server.RemoteModelError("cannot reach model endpoint")
-        h = make_handler(body={"model": "m", "prompt": "q"})
-        h._handle_generate_nonrag()
-        status, obj = h._sent[0]
-        self.assertEqual(status, 502)
-        self.assertIn("LLM endpoint", obj["error"])
+        r = api(self.user).post("/api/generate", json={"model": "m", "prompt": "q"})
+        self.assertEqual(r.status_code, 502)
+        self.assertIn("LLM endpoint", r.json()["error"])
 
 
-class WarmupRouteTests(unittest.TestCase):
+class WarmupRouteTests(UsageStoreTestCase):
     def test_warmup_pings_the_worker(self):
-        h = make_handler(path="/api/warmup", body={})
         with patch.object(server.retrieval_models, "warmup_async") as warm:
-            h.do_POST()
+            r = api(self.user).post("/api/warmup", json={})
         warm.assert_called_once()
-        self.assertEqual(h._sent, [(200, {"ok": True})])
+        self.assertEqual((r.status_code, r.json()), (200, {"ok": True}))
 
     def test_warmup_needs_a_login(self):
-        h = make_handler(path="/api/warmup", body={}, user=None)
         with patch.object(server.retrieval_models, "warmup_async") as warm:
-            h.do_POST()
+            r = api(None).post("/api/warmup", json={})
         warm.assert_not_called()
-        self.assertEqual(h._sent[0][0], 401)
+        self.assertEqual(r.status_code, 401)
 
 
 if __name__ == "__main__":

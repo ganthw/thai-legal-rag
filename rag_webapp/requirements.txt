@@ -1,0 +1,9 @@
+# Web server (server.py). Retrieval itself comes from rag_pipeline's environment
+# (numpy, scipy, faiss-cpu, huggingface_hub, requests; + torch etc. only when the
+# encoder/reranker run in-process instead of on the RunPod endpoint).
+fastapi==0.143.3
+starlette==1.8.0   # NDJSONResponse in server.py relies on how it ends a stream
+uvicorn==0.54.0
+
+# tests only (fastapi.testclient)
+httpx==0.28.1

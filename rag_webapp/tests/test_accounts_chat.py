@@ -3,8 +3,9 @@ Unit tests for accounts (db.py + /api/auth/*), per-account comparison
 history (/api/history) and the chat page (chat.py + /api/chats/*).
 
 Like test_server.py: no Ollama, no retrieval models, no real data/app.db --
-each test class gets a fresh throwaway SQLite file, and the LLM / retrieval
-calls are mocked at server.ollama_generate_json, server.ollama_open_stream,
+each test gets a fresh throwaway SQLite file, requests go through FastAPI's
+TestClient with a real session cookie, and the LLM / retrieval calls are
+mocked at server.ollama_generate_json, server.ollama_open_stream,
 server.modular_rag._decompose and chat.retrieve.
 
 Run from rag_webapp/:
@@ -21,13 +22,15 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from starlette.requests import Request
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ["RAG_ENV_FILE"] = os.devnull  # ignore the developer's .env (RunPod settings)
 import server  # noqa: E402  (first: puts rag_pipeline/src on sys.path for chat.py)
 import chat as chat_mod  # noqa: E402
 import db  # noqa: E402
-from test_server import make_handler, make_stream_handler, ollama_ndjson, read_events  # noqa: E402
+from test_server import api, ollama_ndjson, read_events  # noqa: E402
 
 
 class FreshStoreTestCase(unittest.TestCase):
@@ -49,21 +52,12 @@ class FreshStoreTestCase(unittest.TestCase):
         self._tmp.cleanup()
 
 
-def anon_handler(path, body=None, cookie=None):
-    """Handler that resolves the session from its Cookie header for real."""
-    h = make_handler(path=path, body=body)
-    del h._current_user  # back to Handler._current_user -> the session store
-    if cookie:
-        h.headers["Cookie"] = cookie
-    h._sent_headers = []
-    h._send_json = MagicMock(side_effect=lambda obj, status=200, headers=None: (
-        h._sent.append((status, obj)), h._sent_headers.append(headers or {})))
-    h.send_error = MagicMock()
-    return h
+def cookie_value(response):
+    """name=value of the session cookie a response set."""
+    return response.headers["set-cookie"].split(";")[0]
 
 
 # ---------------------------------------------------------------- db.py
-
 class StoreTests(FreshStoreTestCase):
     def test_usernames_are_unique_case_insensitively(self):
         with self.assertRaises(ValueError):
@@ -120,62 +114,60 @@ class StoreTests(FreshStoreTestCase):
 
 class AuthTests(FreshStoreTestCase):
     def test_register_logs_in_with_httponly_cookie(self):
-        h = anon_handler("/api/auth/register", {"username": "carol", "password": "secret3"})
-        h.do_POST()
-        status, obj = h._sent[0]
-        self.assertEqual(status, 200)
-        self.assertEqual(obj["user"]["username"], "carol")
-        cookie = h._sent_headers[0]["Set-Cookie"]
+        r = api(None).post("/api/auth/register", json={"username": "carol", "password": "secret3"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["user"]["username"], "carol")
+        cookie = r.headers["set-cookie"]
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Lax", cookie)
-        token = cookie.split(";")[0].split("=", 1)[1]
+        token = cookie_value(r).split("=", 1)[1]
         self.assertEqual(self.store.user_for_session(token)["username"], "carol")
 
     def test_register_rejects_taken_name(self):
-        h = anon_handler("/api/auth/register", {"username": "alice", "password": "whatever1"})
-        h.do_POST()
-        self.assertEqual(h._sent[0][0], 400)
+        r = api(None).post("/api/auth/register", json={"username": "alice", "password": "whatever1"})
+        self.assertEqual(r.status_code, 400)
 
     def test_login_and_me(self):
-        h = anon_handler("/api/auth/login", {"username": "alice", "password": "secret1"})
-        h.do_POST()
-        self.assertEqual(h._sent[0][0], 200)
-        cookie = h._sent_headers[0]["Set-Cookie"].split(";")[0]
-        me = anon_handler("/api/auth/me", cookie=cookie)
-        me.do_GET()
-        self.assertEqual(me._sent[0], (200, {"user": self.alice}))
+        r = api(None).post("/api/auth/login", json={"username": "alice", "password": "secret1"})
+        self.assertEqual(r.status_code, 200)
+        me = api(None).get("/api/auth/me", headers={"Cookie": cookie_value(r)})
+        self.assertEqual((me.status_code, me.json()), (200, {"user": self.alice}))
 
     def test_wrong_password_is_401(self):
-        h = anon_handler("/api/auth/login", {"username": "alice", "password": "nope"})
-        h.do_POST()
-        self.assertEqual(h._sent[0][0], 401)
+        r = api(None).post("/api/auth/login", json={"username": "alice", "password": "nope"})
+        self.assertEqual(r.status_code, 401)
 
     def test_logout_ends_session_and_clears_cookie(self):
         token = self.store.create_session(self.alice["id"])
-        h = anon_handler("/api/auth/logout", {}, cookie=f"{server.SESSION_COOKIE}={token}")
-        h.do_POST()
-        self.assertIn("Max-Age=0", h._sent_headers[0]["Set-Cookie"])
+        r = api(None).post("/api/auth/logout", json={}, headers={"Cookie": f"{server.SESSION_COOKIE}={token}"})
+        self.assertIn("Max-Age=0", r.headers["set-cookie"])
         self.assertIsNone(self.store.user_for_session(token))
 
     def test_api_needs_login_except_auth_and_models(self):
         for method, path in (("GET", "/api/history"), ("GET", "/api/chats"), ("GET", "/api/case/1"),
-                             ("POST", "/api/generate"), ("POST", "/api/chats"), ("DELETE", "/api/history")):
+                             ("POST", "/api/generate"), ("POST", "/api/chats"), ("DELETE", "/api/history"),
+                             ("GET", "/api/chats/1"), ("PATCH", "/api/chats/1"), ("POST", "/api/chats/1/messages"),
+                             ("POST", "/api/warmup"), ("GET", "/api/ps")):
             with self.subTest(path=path):
-                h = anon_handler(path, {})
-                getattr(h, "do_" + method)()
-                self.assertEqual(h._sent[0][0], 401)
+                r = api(None).request(method, path, json={})
+                self.assertEqual(r.status_code, 401)
+                self.assertTrue(r.json()["login_required"])
         with patch("server.ollama_request", return_value={"models": []}):
-            h = anon_handler("/api/models")
-            h.do_GET()
-            self.assertEqual(h._sent[0][0], 200)
+            self.assertEqual(api(None).get("/api/models").status_code, 200)
+
+    def test_bad_session_cookie_is_just_logged_out(self):
+        for cookie in (f"{server.SESSION_COOKIE}=not-a-token", 'garbage=";;', ""):
+            with self.subTest(cookie=cookie):
+                self.assertEqual(api(None).get("/api/history", headers={"Cookie": cookie}).status_code, 401)
 
     def test_page_and_chat_script_are_public(self):
         # i18n.js loads before login: the login screen is translated too.
         for path in ("/", "/chat.js", "/i18n.js"):
-            h = anon_handler(path)
-            h._send_file = MagicMock()
-            h.do_GET()
-            h._send_file.assert_called_once()
+            with self.subTest(path=path):
+                r = api(None).get(path)
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.headers["cache-control"], "no-cache")
+        self.assertTrue(api(None).get("/chat.js").headers["content-type"].startswith("text/javascript"))
 
 
 # ---------------------------------------------------------------- comparison history API
@@ -186,22 +178,18 @@ class DeploySettingsTests(FreshStoreTestCase):
     def test_cookie_secure_only_when_enabled(self):
         for secure in (False, True):
             with self.subTest(secure=secure), patch("server.SECURE_COOKIE", secure):
-                h = anon_handler("/api/auth/login", {"username": "alice", "password": "secret1"})
-                h.do_POST()
-                self.assertEqual("; Secure" in h._sent_headers[0]["Set-Cookie"], secure)
+                r = api(None).post("/api/auth/login", json={"username": "alice", "password": "secret1"})
+                self.assertEqual("; Secure" in r.headers["set-cookie"], secure)
 
     def test_registration_can_be_closed(self):
         with patch("server.REGISTRATION_CLOSED", True):
-            cfg = anon_handler("/api/auth/config")
-            cfg.do_GET()
-            self.assertEqual(cfg._sent[0], (200, {"registration_open": False}))
-            h = anon_handler("/api/auth/register", {"username": "carol", "password": "secret3"})
-            h.do_POST()
-            self.assertEqual(h._sent[0][0], 403)
+            cfg = api(None).get("/api/auth/config")
+            self.assertEqual((cfg.status_code, cfg.json()), (200, {"registration_open": False}))
+            r = api(None).post("/api/auth/register", json={"username": "carol", "password": "secret3"})
+            self.assertEqual(r.status_code, 403)
             self.assertIsNone(self.store.verify_user("carol", "secret3"))
-            login = anon_handler("/api/auth/login", {"username": "alice", "password": "secret1"})
-            login.do_POST()  # existing accounts still log in
-            self.assertEqual(login._sent[0][0], 200)
+            login = api(None).post("/api/auth/login", json={"username": "alice", "password": "secret1"})
+            self.assertEqual(login.status_code, 200)  # existing accounts still log in
 
     def test_set_password_logs_user_out(self):
         token = self.store.create_session(self.alice["id"])
@@ -225,12 +213,12 @@ class DeploySettingsTests(FreshStoreTestCase):
             self.assertEqual(manage_users.main(["passwd", "nobody"]), 1)
 
     def test_client_ip_trusts_forwarded_for_only_behind_proxy(self):
-        h = anon_handler("/api/auth/login")
-        h.headers["X-Forwarded-For"] = "6.6.6.6, 203.0.113.9"
+        request = Request({"type": "http", "headers": [(b"x-forwarded-for", b"6.6.6.6, 203.0.113.9")],
+                           "client": ("127.0.0.1", 0)})
         with patch("server.TRUST_PROXY", False):
-            self.assertEqual(h._client_ip(), "127.0.0.1")
+            self.assertEqual(server.client_ip(request), "127.0.0.1")
         with patch("server.TRUST_PROXY", True):
-            self.assertEqual(h._client_ip(), "203.0.113.9")
+            self.assertEqual(server.client_ip(request), "203.0.113.9")
 
     def test_rate_limiter_window(self):
         rl = server.RateLimiter(2, 60)
@@ -243,28 +231,29 @@ class DeploySettingsTests(FreshStoreTestCase):
 
     def test_login_attempts_limited_per_ip(self):
         with patch("server.auth_limiter", server.RateLimiter(2, 600)):
-            statuses = []
-            for _ in range(3):
-                h = anon_handler("/api/auth/login", {"username": "alice", "password": "nope"})
-                h.do_POST()
-                statuses.append(h._sent[0][0])
-            self.assertEqual(statuses, [401, 401, 429])
-            self.assertIn("Retry-After", h._sent_headers[0])
+            responses = [api(None).post("/api/auth/login", json={"username": "alice", "password": "nope"})
+                         for _ in range(3)]
+            self.assertEqual([r.status_code for r in responses], [401, 401, 429])
+            self.assertIn("retry-after", responses[-1].headers)
+
+    def test_forwarded_ip_is_what_gets_limited_behind_proxy(self):
+        with patch("server.auth_limiter", server.RateLimiter(1, 600)), patch("server.TRUST_PROXY", True):
+            def login(ip):
+                return api(None).post("/api/auth/login", json={"username": "alice", "password": "nope"},
+                                      headers={"X-Forwarded-For": ip}).status_code
+            self.assertEqual([login("203.0.113.9"), login("203.0.113.9"), login("198.51.100.7")], [401, 429, 401])
 
     def test_llm_requests_limited_per_user(self):
+        body = {"model": "m", "prompt": "x"}
         with patch("server.llm_limiter", server.RateLimiter(1, 600)), \
-                patch.object(server.Handler, "_handle_generate_nonrag") as gen:
-            first = make_handler("/api/generate", {"prompt": "x"}, user=self.alice)
-            first.do_POST()
-            second = make_handler("/api/generate", {"prompt": "x"}, user=self.alice)
-            second.do_POST()
-            other = make_handler("/api/generate", {"prompt": "x"}, user=self.bob)
-            other.do_POST()
+                patch("server.generate", return_value={"response": "ok"}) as gen:
+            first = api(self.alice).post("/api/generate", json=body)
+            second = api(self.alice).post("/api/generate", json=body)
+            other = api(self.bob).post("/api/generate", json=body)
+            self.assertEqual([first.status_code, second.status_code, other.status_code], [200, 429, 200])
             self.assertEqual(gen.call_count, 2)
-            self.assertEqual(second._sent[0][0], 429)
-            history = make_handler("/api/history", {"model": "m", "prompt": "p", "results": {}}, user=self.alice)
-            history.do_POST()  # non-LLM routes aren't counted
-            self.assertEqual(history._sent[0][0], 200)
+            history = api(self.alice).post("/api/history", json={"model": "m", "prompt": "p", "results": {}})
+            self.assertEqual(history.status_code, 200)  # non-LLM routes aren't counted
 
 
 class HistoryApiTests(FreshStoreTestCase):
@@ -272,45 +261,32 @@ class HistoryApiTests(FreshStoreTestCase):
            "results": {"nonrag": {"response": "a"}}}
 
     def test_add_list_delete(self):
-        h = make_handler("/api/history", self.RUN, user=self.alice)
-        h.do_POST()
-        rid = h._sent[0][1]["id"]
-        h = make_handler("/api/history", user=self.alice)
-        h.do_GET()
-        runs = h._sent[0][1]["runs"]
+        rid = api(self.alice).post("/api/history", json=self.RUN).json()["id"]
+        runs = api(self.alice).get("/api/history").json()["runs"]
         self.assertEqual([r["id"] for r in runs], [rid])
         self.assertEqual(runs[0]["filters"]["top_k"], 3)
-        h = make_handler(f"/api/history/{rid}", user=self.bob)
-        h.do_DELETE()
-        self.assertEqual(h._sent[0][0], 404)  # not bob's
-        h = make_handler(f"/api/history/{rid}", user=self.alice)
-        h.do_DELETE()
-        self.assertEqual(h._sent[0][0], 200)
+        self.assertEqual(api(self.bob).delete(f"/api/history/{rid}").status_code, 404)  # not bob's
+        self.assertEqual(api(self.alice).delete(f"/api/history/{rid}").status_code, 200)
 
     def test_rejects_malformed_run(self):
         for bad in ({"model": "m", "prompt": "", "results": {}}, {"model": "m", "prompt": "q", "results": []},
                     {"model": "m", "prompt": "q", "results": {}, "ts": "yesterday"}):
             with self.subTest(bad=bad):
-                h = make_handler("/api/history", bad, user=self.alice)
-                h.do_POST()
-                self.assertEqual(h._sent[0][0], 400)
+                self.assertEqual(api(self.alice).post("/api/history", json=bad).status_code, 400)
 
     def test_import_keeps_timestamps_and_is_all_or_nothing(self):
-        h = make_handler("/api/history/import", {"runs": [dict(self.RUN, ts=10.0), {"model": "m"}]}, user=self.alice)
-        h.do_POST()
-        self.assertEqual(h._sent[0][0], 400)
+        r = api(self.alice).post("/api/history/import", json={"runs": [dict(self.RUN, ts=10.0), {"model": "m"}]})
+        self.assertEqual(r.status_code, 400)
         self.assertEqual(self.store.list_compare_runs(self.alice["id"]), [])
-        h = make_handler("/api/history/import", {"runs": [dict(self.RUN, ts=10.0), dict(self.RUN, ts=20.0)]},
-                         user=self.alice)
-        h.do_POST()
-        self.assertEqual(h._sent[0][1], {"imported": 2})
+        r = api(self.alice).post("/api/history/import",
+                                 json={"runs": [dict(self.RUN, ts=10.0), dict(self.RUN, ts=20.0)]})
+        self.assertEqual(r.json(), {"imported": 2})
         self.assertEqual([r["ts"] for r in self.store.list_compare_runs(self.alice["id"])], [20.0, 10.0])
 
     def test_clear(self):
         self.store.add_compare_run(self.alice["id"], self.RUN)
         self.store.add_compare_run(self.bob["id"], self.RUN)
-        h = make_handler("/api/history", user=self.alice)
-        h.do_DELETE()
+        api(self.alice).delete("/api/history")
         self.assertEqual(self.store.list_compare_runs(self.alice["id"]), [])
         self.assertEqual(len(self.store.list_compare_runs(self.bob["id"])), 1)
 
@@ -439,28 +415,21 @@ class ChatApiTests(FreshStoreTestCase):
         return self.store.create_chat((user or self.alice)["id"], chat_mod.NEW_CHAT_TITLE)
 
     def test_create_list_get_rename_delete(self):
-        h = make_handler("/api/chats", {"settings": {"modules": {"rerank": False}}}, user=self.alice)
-        h.do_POST()
-        cid = h._sent[0][1]["chat"]["id"]
-        h = make_handler("/api/chats", user=self.alice)
-        h.do_GET()
-        self.assertEqual([c["id"] for c in h._sent[0][1]["chats"]], [cid])
-        h = make_handler(f"/api/chats/{cid}", {"title": "  ชื่อใหม่ "}, user=self.alice)
-        h.do_PATCH()
+        cid = api(self.alice).post("/api/chats", json={"settings": {"modules": {"rerank": False}}}).json()["chat"]["id"]
+        self.assertEqual([c["id"] for c in api(self.alice).get("/api/chats").json()["chats"]], [cid])
+        api(self.alice).patch(f"/api/chats/{cid}", json={"title": "  ชื่อใหม่ "})
         self.assertEqual(self.store.get_chat(self.alice["id"], cid)["title"], "ชื่อใหม่")
-        h = make_handler(f"/api/chats/{cid}", user=self.bob)
-        h.do_GET()
-        self.assertEqual(h._sent[0][0], 404)
-        h = make_handler(f"/api/chats/{cid}", user=self.alice)
-        h.do_DELETE()
+        self.assertEqual(api(self.bob).get(f"/api/chats/{cid}").status_code, 404)
+        self.assertEqual(api(self.bob).patch(f"/api/chats/{cid}", json={"title": "x"}).status_code, 404)
+        self.assertEqual(api(self.alice).patch(f"/api/chats/{cid}", json={"title": " "}).status_code, 400)
+        self.assertEqual(api(self.alice).get("/api/chats/abc").status_code, 404)
+        api(self.alice).delete(f"/api/chats/{cid}")
         self.assertIsNone(self.store.get_chat(self.alice["id"], cid))
 
     def _send(self, chat_id, content, modules=None, filters=None, user=None):
-        h = make_stream_handler(f"/api/chats/{chat_id}/messages",
-                                {"content": content, "model": "m", "modules": modules or {}, "filters": filters or {}})
-        h._current_user = MagicMock(return_value=user or self.alice)
-        h.do_POST()
-        return h
+        return api(user or self.alice).post(
+            f"/api/chats/{chat_id}/messages",
+            json={"content": content, "model": "m", "modules": modules or {}, "filters": filters or {}})
 
     @patch("server.ollama_open_stream")
     @patch("server.ollama_generate_json")
@@ -473,9 +442,9 @@ class ChatApiTests(FreshStoreTestCase):
         open_stream.return_value = (ollama_ndjson({"response": "สิบ"}, {"response": "ปี [1]"},
                                                   {"done": True, "eval_count": 2, "eval_duration": 1_000_000_000}), 0)
         chat = self._chat()
-        h = self._send(chat["id"], "ครอบครองที่ดินคนอื่นกี่ปีถึงได้กรรมสิทธิ์", filters={"top_k": 2, "year_from": 2550})
+        r = self._send(chat["id"], "ครอบครองที่ดินคนอื่นกี่ปีถึงได้กรรมสิทธิ์", filters={"top_k": 2, "year_from": 2550})
 
-        events = read_events(h)
+        events = read_events(r)
         self.assertEqual([e["type"] for e in events], ["user_message", "route", "retrieval", "token", "token", "done"])
         self.assertEqual(events[1]["query"], "ครอบครองปรปักษ์ใช้เวลากี่ปี")
         self.assertEqual(events[2]["sub_queries"], ["ระยะเวลาครอบครองปรปักษ์", "เจตนาเป็นเจ้าของ"])
@@ -491,6 +460,9 @@ class ChatApiTests(FreshStoreTestCase):
         self.assertEqual([p["docid"] for p in reply["meta"]["passages"]], ["11", "12"])
         self.assertEqual(reply["meta"]["tokens_per_sec"], 2.0)
         self.assertEqual(saved["settings"]["filters"]["top_k"], 2)
+        # both LLM calls of the turn are logged under alice
+        self.assertEqual(set(self.store.usage_summary()["by_source"]), {"chat_router", "chat"})
+        self.assertEqual(self.store.usage_summary()["active_users"], 1)
 
     @patch("server.ollama_open_stream")
     @patch("server.ollama_generate_json")
@@ -502,8 +474,8 @@ class ChatApiTests(FreshStoreTestCase):
                                {"passages": [chat_mod.passage_record(_hit("11", 0.9))]})
         gen_json.return_value = {"need_retrieval": False, "query": "", "reason": "ขอให้สรุป"}
         open_stream.return_value = (ollama_ndjson({"response": "สรุป"}, {"done": True}), 0)
-        h = self._send(chat["id"], "สรุปให้สั้นลง")
-        self.assertEqual([e["type"] for e in read_events(h)], ["user_message", "route", "token", "done"])
+        r = self._send(chat["id"], "สรุปให้สั้นลง")
+        self.assertEqual([e["type"] for e in read_events(r)], ["user_message", "route", "token", "done"])
         retrieve.assert_not_called()
         prompt = open_stream.call_args.args[1]
         self.assertIn("จากการค้นครั้งล่าสุด", prompt)
@@ -526,8 +498,7 @@ class ChatApiTests(FreshStoreTestCase):
     def test_ollama_down_is_error_event_and_saved(self, gen_json):
         gen_json.side_effect = urllib.error.URLError("refused")
         chat = self._chat()
-        h = self._send(chat["id"], "q")
-        events = read_events(h)
+        events = read_events(self._send(chat["id"], "q"))
         self.assertEqual([e["type"] for e in events], ["user_message", "error"])
         self.assertIn("ollama serve", events[-1]["error"])
         reply = self.store.get_chat(self.alice["id"], chat["id"])["messages"][-1]
@@ -539,33 +510,26 @@ class ChatApiTests(FreshStoreTestCase):
         resp = ollama_ndjson({"response": "a"}, {"response": "b"}, {"done": True})
         open_stream.return_value = (resp, 0)
         chat = self._chat()
-        h = make_stream_handler(f"/api/chats/{chat['id']}/messages", {"content": "hi", "model": "m"})
-        h._current_user = MagicMock(return_value=self.alice)
-        writes = []
-
-        def write(data):
-            writes.append(data)
-            if len(writes) >= 3:  # user_message, route, first token -> then the browser goes away
-                raise ConnectionAbortedError("stopped")
-        h.wfile = MagicMock()
-        h.wfile.write.side_effect = write
-        h.do_POST()
+        user_msg = self.store.add_message(chat["id"], "user", "hi")
+        events = server.chat_reply_events(chat["id"], "hi", "m", chat_mod.parse_modules(None),
+                                          server.parse_filters(None), [], user_msg, None)
+        # user_message, route, first token -> then the browser goes away
+        self.assertEqual([next(events)["type"] for _ in range(3)], ["user_message", "route", "token"])
+        events.close()
         self.assertTrue(resp.closed)
         reply = self.store.get_chat(self.alice["id"], chat["id"])["messages"][-1]
+        self.assertEqual((reply["role"], reply["content"]), ("assistant", "a"))
         self.assertTrue(reply["meta"]["stopped"])
 
     def test_validation_and_ownership(self):
         chat = self._chat(self.bob)
-        h = self._send(chat["id"], "q")  # alice posting into bob's chat
-        self.assertEqual(h._sent[0][0], 404)
+        self.assertEqual(self._send(chat["id"], "q").status_code, 404)  # alice posting into bob's chat
         mine = self._chat()
         for body in ({"content": "", "model": "m"}, {"content": "q", "model": "m", "modules": {"rerank": 1}},
                      {"content": "q", "model": "m", "filters": {"top_k": 99}}):
             with self.subTest(body=body):
-                h = make_stream_handler(f"/api/chats/{mine['id']}/messages", body)
-                h._current_user = MagicMock(return_value=self.alice)
-                h.do_POST()
-                self.assertEqual(h._sent[0][0], 400)
+                r = api(self.alice).post(f"/api/chats/{mine['id']}/messages", json=body)
+                self.assertEqual(r.status_code, 400)
         self.assertEqual(self.store.get_chat(self.alice["id"], mine["id"])["messages"], [])
 
 
