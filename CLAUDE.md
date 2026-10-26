@@ -138,6 +138,11 @@ sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64�
   `RAG_LLM_RATE_LIMIT=60`, `RAG_RATE_WINDOW=600` (ตัวนับอยู่ใน RAM — restart = ล้าง)
 - **บัญชี**: สร้างด้วย `rag_webapp/manage_users.py` (add/passwd/list) บนเซิร์ฟเวอร์ — user0001–user0010 รหัสสุ่ม 6 หลัก,
   โพยอยู่ที่ `Desktop/RAG webapp accounts.txt` (นอก repo) — `app.db` บนเซิร์ฟเวอร์เป็นคนละไฟล์กับในเครื่อง ห้ามอัปทับ
+- **backup `app.db`** (2026-10-26): `rag_webapp/backup_db.py` (SQLite online-backup API → `PRAGMA integrity_check` → gzip, เก็บ 14 ไฟล์ล่าสุด)
+  รันทุกวัน 03:30 (เวลาไทย) ด้วย systemd `rag-db-backup.timer` → `~/app/rag_webapp/data/backups/` (chmod 700/600; อยู่ใน `data/` จึงไม่โดน tar อัปโค้ดทับ)
+  + Hetzner Backups (snapshot ทั้งเครื่อง) — **ลบเครื่องแล้ว backup ของ Hetzner หายด้วย** → ดึงสำเนามาเครื่อง local ก่อน:
+  `scp -i ~/.ssh/id_ed25519_hetzner "rag@<server-ip>:app/rag_webapp/data/backups/app-*.db.gz" ~/Desktop/thai-legal-rag-db-backups/`
+  กู้คืน: `sudo systemctl stop rag-webapp` → `gunzip -c <ไฟล์> > data/app.db` → `sudo systemctl start rag-webapp`
 - **tests ไม่อ่าน `.env`** (ตั้ง `RAG_ENV_FILE=os.devnull`) — เคยอ่านแล้วไปปลุก RunPod จริงตอนรัน test
 - smoke test ผ่าน HTTPS (2026-10-21): การ์ด 4 ใบ 200 พร้อมกัน ~28 วิ (worker อุ่น), stream token แรก 1.3 วิ, ดูคดีเต็ม, แชท route→retrieval→token→done
 
@@ -196,7 +201,7 @@ POST /api/warmup + หน้าเว็บส่ง warmup ทุก 5 นา�
 รัน local ใช้ Ollama เป็น default หรือตั้ง `RAG_LLM_BACKEND=runpod` ใน `.env`
 
 **ก่อน deploy ใช้จริง**: รัน `python -m unittest discover -s tests -v` จากในโฟลเดอร์นี้ก่อนเสมอ
-(113 tests, ~2 วินาที, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
+(125 tests, ~2 วินาที, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
 stripping, sub-query truncation, case_number dedup, error→HTTP-status mapping) แล้วต่อด้วย manual
 smoke test กับ Ollama จริง: ยิงทั้ง 4 การ์ดด้วยคำถามจริง, เช็ค Thai encoding บน browser, ลองยิง
 Advanced/Modular RAG พร้อมกันหลาย request ดู GPU/CPU contention, และตรวจว่า error message
