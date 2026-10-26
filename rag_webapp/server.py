@@ -81,7 +81,7 @@ import urllib.error
 from pathlib import Path
 
 import anyio
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -147,6 +147,7 @@ RATE_WINDOW_SEC = int(os.environ.get("RAG_RATE_WINDOW", "600"))
 AUTH_RATE_LIMIT = int(os.environ.get("RAG_AUTH_RATE_LIMIT", "0"))  # login/register tries per IP per window
 LLM_RATE_LIMIT = int(os.environ.get("RAG_LLM_RATE_LIMIT", "0"))    # LLM requests per user per window
 
+import cases as cases_mod  # noqa: E402
 import chat as chat_mod  # noqa: E402  (needs rag_pipeline/src on sys.path)
 import db  # noqa: E402
 from retrieval.remote_models import RemoteModelError  # noqa: E402
@@ -1355,6 +1356,176 @@ def chat_reply_events(chat_id, content, model, modules, filters, history, user_m
         yield {"type": "done", "message": saved}
 
 
+# ---- case files: uploaded documents (cases.py) ----
+# Uploads wait here only until their text is out; the job deletes them.
+UPLOAD_DIR = ROOT / "data" / "uploads"
+NEW_CASE_TITLE = "สำนวนใหม่"
+MAX_DOCS_PER_CASE = 50
+CASE_SEARCH_POOL = 30  # fused candidates the reranker sees
+CASE_SEARCH_K = 8
+
+_ocr = None
+_document_jobs = None
+_case_lock = threading.Lock()
+
+
+def get_ocr():
+    """RemoteOCR on the OCR endpoint (RAG_OCR_ENDPOINT), or None when there is none."""
+    global _ocr
+    import config as cfg  # rag_pipeline/config.py
+    if not cfg.OCR_ENDPOINT:
+        return None
+    if _ocr is None:
+        from retrieval.remote_models import RemoteOCR, RunPodClient
+        _ocr = RemoteOCR(RunPodClient(cfg.OCR_ENDPOINT, cfg.RUNPOD_API_KEY, timeout=cfg.OCR_ENDPOINT_TIMEOUT),
+                         cfg.OCR_MODEL)
+    return _ocr
+
+
+def encode_passages(texts, on_done=None):
+    """[(dense (dim,) float32, sparse dict)] with the judgments' encoder --
+    on the GPU endpoint when there is one, else the local models."""
+    retrieval_models.ensure_loaded()
+    retrieval_models.raise_if_failed()
+    if retrieval_models.remote:
+        return retrieval_models.remote_encoder.encode_many(texts, on_done=on_done)
+    from retrieval.sparse import QUERY_MAX_TOKENS  # the length the endpoint encodes at too
+    out = []
+    for i in range(0, len(texts), 16):
+        sparse, dense = retrieval_models.sparse.encoder.encode(texts[i:i + 16], QUERY_MAX_TOKENS)
+        out.extend(zip(dense, sparse))
+        if on_done:
+            on_done(len(out))
+    return out
+
+
+def document_jobs():
+    global _document_jobs
+    if _document_jobs is None:
+        with _case_lock:
+            if _document_jobs is None:
+                _document_jobs = cases_mod.DocumentJobs(get_store, encode_passages, get_ocr)
+    return _document_jobs
+
+
+def search_case(user_id, case_id, query, k=CASE_SEARCH_K):
+    """The case's best chunks for a query: hybrid (dense + sparse, RRF), then
+    the cross-encoder reranks the pool -- the same models as the judgments.
+    [{document_id, filename, page, text, score}], best first."""
+    from retrieval.case_files import search_chunks
+    chunks = get_store().case_chunks(user_id, case_id)
+    if not chunks:
+        return []
+    (dense, sparse), = encode_passages([query])
+    pool = [c for c, _ in search_chunks(chunks, dense, sparse, k=CASE_SEARCH_POOL)]
+    scores = retrieval_models.reranker.score(query, [c["text"] for c in pool])
+    ranked = sorted(zip(pool, scores), key=lambda x: -float(x[1]))[:k]
+    return [{"document_id": c["document_id"], "filename": c["filename"], "page": c["page"], "seq": c["seq"],
+             "text": c["text"], "score": round(float(s), 4)} for c, s in ranked]
+
+
+def own_case(user, case_id):
+    found = get_store().get_case(user["id"], case_id)
+    if found is None:
+        raise ApiError(404, "case not found")
+    return found
+
+
+def upload_size_ok(request: Request):
+    """Rejects an oversized upload by its Content-Length before the body is read."""
+    length = request.headers.get("content-length", "")
+    if length.isdigit() and int(length) > cases_mod.MAX_UPLOAD_BYTES + 64 * 1024:
+        raise ApiError(413, f"ไฟล์ใหญ่เกิน {cases_mod.MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+
+
+@app.get("/api/cases")
+def cases_list(user=Depends(require_user)):
+    import config as cfg  # rag_pipeline/config.py
+    return {"cases": get_store().list_cases(user["id"]), "ocr": bool(cfg.OCR_ENDPOINT),
+            "max_upload_mb": cases_mod.MAX_UPLOAD_BYTES // (1024 * 1024)}
+
+
+@app.post("/api/cases")
+def case_create(user=Depends(require_user), body=Depends(json_object)):
+    title = body.get("title")
+    if title is not None and (not isinstance(title, str) or not title.strip()):
+        raise ApiError(400, "title must be a non-empty string")
+    return {"case": get_store().create_case(user["id"], title.strip() if title else NEW_CASE_TITLE)}
+
+
+@app.get("/api/cases/{case_id:int}")
+def case_get(case_id: int, user=Depends(require_user)):
+    return {"case": own_case(user, case_id)}
+
+
+@app.patch("/api/cases/{case_id:int}")
+def case_rename(case_id: int, user=Depends(require_user), body=Depends(json_object)):
+    title = body.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise ApiError(400, "title must be a non-empty string")
+    if not get_store().rename_case(user["id"], case_id, title.strip()):
+        raise ApiError(404, "case not found")
+    return {"ok": True}
+
+
+@app.delete("/api/cases/{case_id:int}")
+def case_delete(case_id: int, user=Depends(require_user)):
+    if not get_store().delete_case(user["id"], case_id):
+        raise ApiError(404, "not found")
+    return {"ok": True}
+
+
+@app.post("/api/cases/{case_id:int}/documents", dependencies=[Depends(upload_size_ok)])
+def case_upload(case_id: int, user=Depends(llm_quota), file: UploadFile = File(...), force_ocr: bool = Form(False)):
+    found = own_case(user, case_id)
+    if len(found["documents"]) >= MAX_DOCS_PER_CASE:
+        raise ApiError(400, f"สำนวนหนึ่งมีเอกสารได้ไม่เกิน {MAX_DOCS_PER_CASE} ไฟล์")
+    name = Path(file.filename or "").name.strip()[:200] or "document"
+    head = file.file.read(8)
+    try:
+        kind = cases_mod.detect_kind(name, head)
+    except ValueError as e:
+        raise ApiError(400, str(e)) from None
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = UPLOAD_DIR / f"upload-{os.urandom(8).hex()}"  # never a user-chosen name or path
+    size = len(head)
+    try:
+        with open(tmp, "wb") as out:
+            out.write(head)
+            while chunk := file.file.read(1024 * 1024):
+                size += len(chunk)
+                if size > cases_mod.MAX_UPLOAD_BYTES:
+                    raise ApiError(413, f"ไฟล์ใหญ่เกิน {cases_mod.MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+                out.write(chunk)
+        if size == 0:
+            raise ApiError(400, "ไฟล์ว่างเปล่า")
+        doc = get_store().add_document(case_id, name, kind, size)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    document_jobs().submit(doc["id"], case_id, str(tmp), kind, force_ocr=force_ocr)
+    return {"document": doc}
+
+
+@app.delete("/api/cases/{case_id:int}/documents/{doc_id:int}")
+def case_document_delete(case_id: int, doc_id: int, user=Depends(require_user)):
+    if not get_store().delete_document(user["id"], case_id, doc_id):
+        raise ApiError(404, "not found")
+    return {"ok": True}
+
+
+@app.post("/api/cases/{case_id:int}/search")
+def case_search(case_id: int, user=Depends(llm_quota), body=Depends(json_object)):
+    own_case(user, case_id)
+    query = body.get("query").strip() if isinstance(body.get("query"), str) else ""
+    if not query:
+        raise ApiError(400, "query is required")
+    try:
+        return {"results": search_case(user["id"], case_id, query)}
+    except (RemoteModelError, RuntimeError) as e:
+        raise ApiError(502, str(e)) from None
+
+
 # ---- the four comparison cards ----
 def generate_args(body):
     """(model, prompt, stream, filters) from a card's POST body, or a 400."""
@@ -1454,6 +1625,12 @@ def main():
     if retrieval_models.remote:
         # Index-only loading (no models) -- do it now so the first search doesn't wait.
         threading.Thread(target=retrieval_models.ensure_loaded, daemon=True).start()
+    # Uploads a restart interrupted can't resume: their temporary files go, their rows say so.
+    interrupted = get_store().fail_unfinished_documents(cases_mod.INTERRUPTED)
+    for leftover in UPLOAD_DIR.glob("upload-*") if UPLOAD_DIR.is_dir() else ():
+        leftover.unlink(missing_ok=True)
+    if interrupted:
+        print(f"[cases] {interrupted} upload(s) interrupted by the restart marked as failed")
     print(f"Serving {ROOT / 'index.html'} at http://{HOST}:{PORT}/")
     if LLM_BACKEND == "runpod":
         print(f"LLM: {REMOTE_LLM_MODEL} on the RunPod worker (RAG_LLM_BACKEND=runpod)")

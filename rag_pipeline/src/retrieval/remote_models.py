@@ -148,6 +148,26 @@ class RemoteEncoder:
         """{token_id: weight} -- what SparseEncoder.encode gives for one query."""
         return self._encode(query)[1]
 
+    def encode_many(self, texts, workers=8, on_done=None):
+        """[(dense (dim,) float32, sparse dict)] for many texts (an uploaded
+        document's chunks), one job each with `workers` in flight -- the
+        worker runs that many at once. Not cached: these are seen once.
+        on_done(n) is called after each finished text."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        def one(text):
+            out = self.client.run({"op": "encode", "query": text})
+            return (np.asarray(out["dense"], dtype=np.float32),
+                    {int(t): float(w) for t, w in out["sparse"].items()})
+
+        results = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for i, res in enumerate(pool.map(one, texts), 1):
+                results.append(res)
+                if on_done:
+                    on_done(i)
+        return results
+
 
 class RemoteReranker:
     """Same score() interface as retrieval.rerank.Reranker."""
@@ -190,6 +210,53 @@ class RemoteLLM:
         job_id = self.client.start({"op": "generate", "prompt": prompt, "max_tokens": max_tokens,
                                     "temperature": temperature, "stream": True})
         return RemoteStream(self.client, job_id)
+
+
+# Typhoon OCR 1.5 only works with the prompt it was trained on (model card of
+# scb10x/typhoon-ocr1.5-2b), so this is copied verbatim.
+TYPHOON_OCR_PROMPT = """Extract all text from the image.
+
+Instructions:
+- Only return the clean Markdown.
+- Do not include any explanation or extra text.
+- You must include all information on the page.
+
+Formatting Rules:
+- Tables: Render tables using <table>...</table> in clean HTML format.
+- Equations: Render equations using LaTeX syntax with inline ($...$) and block ($$...$$).
+- Images/Charts/Diagrams: Wrap any clearly defined visual areas (e.g. charts, diagrams, pictures) in:
+
+<figure>
+Describe the image's main elements (people, objects, text), note any contextual clues (place, event, culture), mention visible text and its meaning, provide deeper analysis when relevant (especially for financial charts, graphs, or documents), comment on style or architecture if relevant, then give a concise overall summary. Describe in Thai.
+</figure>
+
+- Page Numbers: Wrap page numbers in <page_number>...</page_number> (e.g., <page_number>14</page_number>).
+- Checkboxes: Use ☐ for unchecked and ☑ for checked boxes."""
+OCR_IMAGE_SIDE = 1800  # the model was trained on images whose longer side is 1800 px
+
+
+class RemoteOCR:
+    """Page images -> Markdown text with Typhoon OCR on its own RunPod
+    endpoint (RunPod's stock vLLM worker, OpenAI-compatible route), separate
+    from the encoder/LLM worker: it only wakes up when a scan is uploaded."""
+
+    def __init__(self, client, model):
+        self.client = client
+        self.model = model
+
+    def page_text(self, png_bytes, max_tokens=8000):
+        """Text of one page; png_bytes already scaled to OCR_IMAGE_SIDE."""
+        import base64
+        image = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+        out = self.client.run({"openai_route": "/v1/chat/completions", "openai_input": {
+            "model": self.model, "max_tokens": max_tokens, "temperature": 0.1,
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": image}},
+                                                      {"type": "text", "text": TYPHOON_OCR_PROMPT}]}],
+        }})
+        choices = (out.get("choices") if isinstance(out, dict) else None) or []
+        if not choices:
+            raise RemoteModelError(f"OCR endpoint returned no text: {str(out)[:200]}")
+        return choices[0]["message"]["content"] or ""
 
 
 class RemoteStream:

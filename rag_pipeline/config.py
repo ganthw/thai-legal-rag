@@ -99,3 +99,8 @@ RETRIEVAL_DEVICE = os.environ.get("RAG_RETRIEVAL_DEVICE", "cpu")
 MODEL_ENDPOINT = os.environ.get("RAG_MODEL_ENDPOINT", "").strip()
 RUNPOD_API_KEY = os.environ.get("RUNPOD_API_KEY", "").strip()
 MODEL_ENDPOINT_TIMEOUT = int(os.environ.get("RAG_MODEL_ENDPOINT_TIMEOUT", "300"))  # covers a cold start
+# OCR for scanned uploads: a separate RunPod endpoint running the stock vLLM
+# worker with Typhoon OCR (same RUNPOD_API_KEY). Unset = scans can't be read.
+OCR_ENDPOINT = os.environ.get("RAG_OCR_ENDPOINT", "").strip()
+OCR_MODEL = os.environ.get("RAG_OCR_MODEL", "scb10x/typhoon-ocr1.5-2b").strip()
+OCR_ENDPOINT_TIMEOUT = int(os.environ.get("RAG_OCR_ENDPOINT_TIMEOUT", "600"))  # cold start + model load

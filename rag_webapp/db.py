@@ -1,8 +1,10 @@
 """
 SQLite storage for the webui: accounts + login sessions, each account's
 comparison-run history (the comparison dashboard) and chats (the chat page),
-plus one row per LLM call (llm_usage: who, which feature, tokens, time) for a
-future admin view of users and token usage.
+case files (uploaded documents' extracted text, chunked and embedded -- the
+uploaded files themselves are never kept), plus one row per LLM call
+(llm_usage: who, which feature, tokens, time) for a future admin view of
+users and token usage.
 
 One file (data/app.db), stdlib only. Every call opens its own short-lived
 connection, which keeps it safe under ThreadingHTTPServer without sharing a
@@ -26,6 +28,9 @@ USERNAME_MIN, USERNAME_MAX = 3, 32
 PASSWORD_MIN = 6
 COMPARE_LIST_LIMIT = 200
 CHAT_TITLE_MAX = 80
+CASE_TITLE_MAX = 120
+# A document's progress: queued -> extracting / ocr -> embedding -> ready (or error)
+DOC_DONE_STATES = ("ready", "error")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -79,7 +84,46 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     elapsed_sec REAL
 );
 CREATE INDEX IF NOT EXISTS llm_usage_created ON llm_usage(created_at);
+CREATE TABLE IF NOT EXISTS cases (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS cases_user_updated ON cases(user_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS case_documents (
+    id INTEGER PRIMARY KEY,
+    case_id INTEGER NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    progress REAL NOT NULL DEFAULT 0,
+    detail TEXT,
+    pages INTEGER,
+    ocr_pages INTEGER,
+    chars INTEGER,
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS case_documents_case ON case_documents(case_id, id);
+CREATE TABLE IF NOT EXISTS case_chunks (
+    id INTEGER PRIMARY KEY,
+    document_id INTEGER NOT NULL REFERENCES case_documents(id) ON DELETE CASCADE,
+    case_id INTEGER NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    page INTEGER,
+    text TEXT NOT NULL,
+    dense BLOB NOT NULL,
+    sparse TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS case_chunks_case ON case_chunks(case_id, document_id, seq);
 """
+
+DOC_COLUMNS = ("id, filename, kind, size_bytes, status, progress, detail, pages, ocr_pages, chars, error, "
+               "created_at, updated_at")
 
 
 def _dumps(obj):
@@ -276,6 +320,105 @@ class Store:
                                "VALUES (?, ?, ?, ?, ?)", (chat_id, role, content, _dumps(meta), now))
             conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
             return {"id": cur.lastrowid, "role": role, "content": content, "meta": meta, "created_at": now}
+
+    # ---- case files (uploaded documents) ----
+
+    def create_case(self, user_id, title):
+        now = time.time()
+        with self._connect() as conn:
+            cur = conn.execute("INSERT INTO cases (user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                               (user_id, title[:CASE_TITLE_MAX], now, now))
+            return self.get_case(user_id, cur.lastrowid, conn=conn)
+
+    def list_cases(self, user_id):
+        """Newest first, with how many documents each holds and how many are still processing."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT c.id, c.title, c.created_at, c.updated_at, COUNT(d.id) AS documents, "
+                "SUM(CASE WHEN d.status NOT IN ('ready', 'error') THEN 1 ELSE 0 END) AS processing "
+                "FROM cases c LEFT JOIN case_documents d ON d.case_id = c.id WHERE c.user_id = ? "
+                "GROUP BY c.id ORDER BY c.updated_at DESC, c.id DESC", (user_id,)).fetchall()
+        return [dict(r, processing=r["processing"] or 0) for r in rows]
+
+    def get_case(self, user_id, case_id, conn=None):
+        """The case with its documents (oldest first) if it belongs to user_id, else None."""
+        if conn is None:
+            with self._connect() as conn:
+                return self.get_case(user_id, case_id, conn=conn)
+        row = conn.execute("SELECT id, title, created_at, updated_at FROM cases WHERE id = ? AND user_id = ?",
+                           (case_id, user_id)).fetchone()
+        if row is None:
+            return None
+        docs = conn.execute(f"SELECT {DOC_COLUMNS} FROM case_documents WHERE case_id = ? ORDER BY id",
+                            (case_id,)).fetchall()
+        return dict(row, documents=[dict(d) for d in docs])
+
+    def rename_case(self, user_id, case_id, title):
+        with self._connect() as conn:
+            return conn.execute("UPDATE cases SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                                (title[:CASE_TITLE_MAX], time.time(), case_id, user_id)).rowcount > 0
+
+    def delete_case(self, user_id, case_id):
+        """Drops the case with every document's text and index."""
+        with self._connect() as conn:
+            return conn.execute("DELETE FROM cases WHERE id = ? AND user_id = ?", (case_id, user_id)).rowcount > 0
+
+    def add_document(self, case_id, filename, kind, size_bytes):
+        now = time.time()
+        with self._connect() as conn:
+            cur = conn.execute("INSERT INTO case_documents (case_id, filename, kind, size_bytes, status, progress, "
+                               "created_at, updated_at) VALUES (?, ?, ?, ?, 'queued', 0, ?, ?)",
+                               (case_id, filename, kind, size_bytes, now, now))
+            conn.execute("UPDATE cases SET updated_at = ? WHERE id = ?", (now, case_id))
+            return dict(conn.execute(f"SELECT {DOC_COLUMNS} FROM case_documents WHERE id = ?",
+                                     (cur.lastrowid,)).fetchone())
+
+    def update_document(self, doc_id, **fields):
+        """Progress from the processing job: any of status, progress, detail,
+        pages, ocr_pages, chars, error. False when the document was deleted
+        meanwhile (the job then stops)."""
+        unknown = set(fields) - {"status", "progress", "detail", "pages", "ocr_pages", "chars", "error"}
+        if unknown:
+            raise ValueError(f"unknown document fields: {sorted(unknown)}")
+        sets = [f"{k} = ?" for k in fields] + ["updated_at = ?"]
+        with self._connect() as conn:
+            return conn.execute(f"UPDATE case_documents SET {', '.join(sets)} WHERE id = ?",
+                                (*fields.values(), time.time(), doc_id)).rowcount > 0
+
+    def delete_document(self, user_id, case_id, doc_id):
+        with self._connect() as conn:
+            return conn.execute("DELETE FROM case_documents WHERE id = ? AND case_id = ? AND case_id IN "
+                                "(SELECT id FROM cases WHERE user_id = ?)", (doc_id, case_id, user_id)).rowcount > 0
+
+    def add_chunks(self, doc_id, case_id, chunks):
+        """chunks: [{seq, page, text, dense (float32 bytes), sparse ({token_id: weight})}].
+        False (nothing stored) when the document was deleted meanwhile."""
+        with self._connect() as conn:
+            if conn.execute("SELECT 1 FROM case_documents WHERE id = ?", (doc_id,)).fetchone() is None:
+                return False
+            conn.executemany("INSERT INTO case_chunks (document_id, case_id, seq, page, text, dense, sparse) "
+                             "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                             [(doc_id, case_id, c["seq"], c.get("page"), c["text"], c["dense"],
+                               json.dumps(c["sparse"])) for c in chunks])
+            return True
+
+    def case_chunks(self, user_id, case_id):
+        """Every chunk of the case's ready documents, for searching it:
+        [{id, document_id, filename, seq, page, text, dense (bytes), sparse (dict)}]."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT k.id, k.document_id, d.filename, k.seq, k.page, k.text, k.dense, k.sparse "
+                "FROM case_chunks k JOIN case_documents d ON d.id = k.document_id JOIN cases c ON c.id = k.case_id "
+                "WHERE k.case_id = ? AND c.user_id = ? AND d.status = 'ready' ORDER BY k.document_id, k.seq",
+                (case_id, user_id)).fetchall()
+        return [dict(r, sparse={int(t): w for t, w in json.loads(r["sparse"]).items()}) for r in rows]
+
+    def fail_unfinished_documents(self, message):
+        """At startup: documents a restart interrupted can't resume (their
+        upload is gone), so they end as errors. Returns how many."""
+        with self._connect() as conn:
+            return conn.execute("UPDATE case_documents SET status = 'error', error = ?, updated_at = ? "
+                                "WHERE status NOT IN (?, ?)", (message, time.time(), *DOC_DONE_STATES)).rowcount
 
     # ---- usage stats ----
 

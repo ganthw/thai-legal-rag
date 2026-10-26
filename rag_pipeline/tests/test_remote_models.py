@@ -87,6 +87,39 @@ class RemoteEncoderTests(unittest.TestCase):
         self.assertEqual(client.run.call_count, 4)  # "a" was evicted by "c"
 
 
+class RemoteEncoderManyTests(unittest.TestCase):
+    def test_encodes_every_text_in_order_without_caching(self):
+        client = MagicMock()
+        client.run.side_effect = lambda inp: {"dense": [float(len(inp["query"])), 0.0], "sparse": {"7": 0.5}}
+        done = []
+        enc = RemoteEncoder(client)
+        out = enc.encode_many(["a", "bbb", "cc"], workers=2, on_done=done.append)
+        self.assertEqual([d[0] for d, _ in out], [1.0, 3.0, 2.0])
+        self.assertEqual(out[0][1], {7: 0.5})
+        self.assertEqual(done, [1, 2, 3])
+        self.assertEqual(len(enc._cache), 0)
+
+
+class RemoteOCRTests(unittest.TestCase):
+    def test_sends_the_image_and_the_official_prompt(self):
+        client = MagicMock()
+        client.run.return_value = {"choices": [{"message": {"content": "# คำฟ้อง"}}]}
+        ocr = remote_models.RemoteOCR(client, "scb10x/typhoon-ocr1.5-2b")
+        self.assertEqual(ocr.page_text(b"\x89PNGdata"), "# คำฟ้อง")
+        job = client.run.call_args.args[0]
+        self.assertEqual(job["openai_route"], "/v1/chat/completions")
+        content = job["openai_input"]["messages"][0]["content"]
+        self.assertTrue(content[0]["image_url"]["url"].startswith("data:image/png;base64,iVBOR"))
+        self.assertEqual(content[1]["text"], remote_models.TYPHOON_OCR_PROMPT)
+        self.assertEqual(job["openai_input"]["model"], "scb10x/typhoon-ocr1.5-2b")
+
+    def test_empty_answer_raises(self):
+        client = MagicMock()
+        client.run.return_value = {"object": "error"}
+        with self.assertRaises(RemoteModelError):
+            remote_models.RemoteOCR(client, "m").page_text(b"x")
+
+
 class RemoteRerankerTests(unittest.TestCase):
     def test_scores(self):
         client = MagicMock()
