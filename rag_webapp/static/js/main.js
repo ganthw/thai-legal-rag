@@ -9,6 +9,7 @@ import { currentUser, startAuth } from './auth.js';
 import { setMode } from './mode.js';
 import { setSubmitMode } from './compare.js';
 import './chat.js';
+import './cases.js';
 
 document.addEventListener('keydown', function (e) {
   if (e.key !== 'Escape') return;

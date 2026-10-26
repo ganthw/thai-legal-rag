@@ -1,13 +1,14 @@
-// Mode: comparison dashboard / chat (body[data-mode], URL #compare / #chat).
+// Mode: chat / comparison dashboard / case files (body[data-mode], URL #chat / #compare / #cases).
 import { closeFilters, setFilterScope } from './filters.js';
 
+var MODES = ['chat', 'compare', 'cases'];  // the first is the landing mode
 var modeListeners = [];
-var modeTabs = document.querySelectorAll('[data-mode-tab="compare"], [data-mode-tab="chat"]');
+var modeTabs = document.querySelectorAll(MODES.map(function (m) { return '[data-mode-tab="' + m + '"]'; }).join(', '));
 
 export function currentMode() { return document.body.getAttribute('data-mode'); }
 
 export function setMode(mode) {
-  if (mode !== 'compare') mode = 'chat';
+  if (MODES.indexOf(mode) === -1) mode = MODES[0];
   var changed = currentMode() !== mode;
   document.body.setAttribute('data-mode', mode);
   modeTabs.forEach(function (t) { t.setAttribute('aria-selected', t.getAttribute('data-mode-tab') === mode ? 'true' : 'false'); });

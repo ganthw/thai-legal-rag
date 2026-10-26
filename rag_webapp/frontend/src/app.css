@@ -127,7 +127,10 @@ html.dark {
     body.nav-open #nav-overlay { display: block; }
 }
 /* Elements that belong to one mode only (body[data-mode] is set by the mode switch) */
-body[data-mode="compare"] [data-mode-only="chat"], body[data-mode="chat"] [data-mode-only="compare"] { display: none !important; }
+body:not([data-mode="chat"]) [data-mode-only="chat"], body:not([data-mode="compare"]) [data-mode-only="compare"],
+body:not([data-mode="cases"]) [data-mode-only="cases"] { display: none !important; }
+/* Case files: drop zone while a file is dragged over it */
+#case-drop.drag-over { border-color: rgb(var(--c-primary)); background: rgb(var(--c-primary-fixed) / 0.35); }
 [data-mode-tab][aria-selected="true"] { background: rgb(var(--c-surface-container-lowest)); color: rgb(var(--c-primary)); box-shadow: 0 1px 2px rgb(0 0 0 / 0.12); }
 /* Sidebar mode items look like the other nav items; the active one is highlighted */
 #sidenav button[data-mode-tab][aria-selected="true"], #sidenav button[data-mode-tab][aria-selected="true"]:hover { background: rgb(var(--c-primary-container)); color: rgb(var(--c-on-primary-container)); box-shadow: none; font-weight: 700; }

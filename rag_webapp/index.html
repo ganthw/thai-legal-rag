@@ -40,6 +40,10 @@
 <span class="material-symbols-outlined">compare_arrows</span>
 <span data-i18n="mode.compare">เทียบ RAG</span>
 </button>
+<button type="button" data-mode-tab="cases" role="tab" aria-selected="false" class="w-[calc(100%+1rem)] -mx-2 flex items-center space-x-3 px-2 py-2 text-on-surface-variant hover:bg-secondary-container rounded-lg font-label-caps text-label-caps transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined">folder_open</span>
+<span data-i18n="mode.cases">สำนวนคดี</span>
+</button>
 </div>
 <div class="my-2 border-t border-outline-variant"></div>
 <div class="flex-1 min-h-0 flex flex-col">
@@ -53,6 +57,11 @@
 <span class="material-symbols-outlined">add_circle</span>
 <span data-i18n="new.compare">เทียบใหม่</span>
 </button>
+
+<button id="new-case-btn" type="button" data-mode-only="cases" class="w-[calc(100%+1rem)] -mx-2 flex items-center space-x-3 px-2 py-2 text-on-surface-variant hover:bg-secondary-container rounded-lg font-label-caps text-label-caps transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined">create_new_folder</span>
+<span data-i18n="new.case">สำนวนใหม่</span>
+</button>
 </div>
 <div data-mode-only="compare" class="mt-2 flex-1 min-h-0 flex flex-col">
 <div class="mb-2 flex items-center justify-between gap-2 font-label-caps text-label-caps text-on-surface-variant">
@@ -64,6 +73,10 @@
 <div data-mode-only="chat" class="mt-2 flex-1 min-h-0 flex flex-col">
 <div class="mb-2 font-label-caps text-label-caps text-on-surface-variant"><span data-i18n="chats.heading">แชทของฉัน</span> - <span id="chat-count">0</span></div>
 <div id="chat-list" class="-mx-2 flex-1 min-h-0 overflow-y-auto space-y-1"></div>
+</div>
+<div data-mode-only="cases" class="mt-2 flex-1 min-h-0 flex flex-col">
+<div class="mb-2 font-label-caps text-label-caps text-on-surface-variant"><span data-i18n="cases.heading">สำนวนของฉัน</span> - <span id="case-count">0</span></div>
+<div id="case-list" class="-mx-2 flex-1 min-h-0 overflow-y-auto space-y-1"></div>
 </div>
 </div>
 <div class="pt-2 mt-2 border-t border-outline-variant flex items-center gap-2">
@@ -195,6 +208,48 @@
 <button id="chat-send" type="button" class="flex-shrink-0 h-[42px] px-4 rounded bg-primary text-on-primary font-code-base text-code-base hover:opacity-90 transition-opacity disabled:opacity-50">ส่ง</button>
 </div>
 </div>
+</div>
+</div>
+<!-- Case files view (cases.js): upload documents, watch them being read, search inside them -->
+<div id="view-cases" data-mode-only="cases" class="flex-1 overflow-y-auto p-margin-mobile md:p-margin-desktop bg-background">
+<div class="max-w-3xl mx-auto">
+<section id="case-empty" class="text-center py-16 space-y-3">
+<span class="material-symbols-outlined text-primary" style="font-size:48px">folder_open</span>
+<h2 class="font-headline-md text-headline-md text-on-surface" data-i18n="cases.emptyTitle">สำนวนคดีของคุณ</h2>
+<p class="font-body-base text-body-base text-on-surface-variant" data-i18n="cases.emptyText">รวมเอกสารของคดีหนึ่งไว้ในสำนวนเดียว เช่น คำฟ้อง คำให้การ พยานหลักฐาน ระบบจะอ่านข้อความแล้วค้นหาในเอกสารเหล่านั้นได้</p>
+<button id="case-empty-new" type="button" class="px-4 py-2 rounded bg-primary text-on-primary font-code-base text-code-base hover:opacity-90 transition-opacity" data-i18n="cases.create">สร้างสำนวนใหม่</button>
+</section>
+<section id="case-detail" class="hidden space-y-6">
+<div class="flex items-center gap-2">
+<input id="case-title-input" maxlength="120" class="flex-1 min-w-0 bg-transparent font-headline-md text-headline-md text-on-surface border border-transparent hover:border-outline-variant focus:border-primary focus:ring-1 focus:ring-primary rounded px-2 py-1 -mx-2" aria-label="ชื่อสำนวน" data-i18n-aria-label="cases.titleLabel">
+<button id="case-delete" type="button" class="p-2 rounded text-on-surface-variant hover:text-status-error" title="ลบสำนวนนี้" aria-label="ลบสำนวนนี้" data-i18n-title="cases.delete" data-i18n-aria-label="cases.delete"><span class="material-symbols-outlined">delete</span></button>
+</div>
+<div class="space-y-2">
+<label id="case-drop" class="block border-2 border-dashed border-outline-variant rounded-xl p-6 text-center cursor-pointer hover:border-primary transition-colors bg-surface-container-lowest">
+<input id="case-file" type="file" multiple accept=".pdf,.docx,.txt,.png,.jpg,.jpeg" class="sr-only">
+<span class="material-symbols-outlined text-primary" style="font-size:36px">upload_file</span>
+<span class="block font-body-base text-body-base text-on-surface" data-i18n="cases.drop">ลากไฟล์มาวางที่นี่ หรือคลิกเพื่อเลือกไฟล์</span>
+<span id="case-drop-hint" class="block font-body-sm text-body-sm text-on-surface-variant"></span>
+</label>
+<label class="flex items-center gap-2 font-body-sm text-body-sm text-on-surface-variant"><input id="case-force-ocr" type="checkbox" class="rounded border-outline-variant text-primary focus:ring-primary"><span data-i18n="cases.forceOcr">OCR ทุกหน้า (ใช้เมื่อข้อความภาษาไทยใน PDF ออกมาเพี้ยน)</span></label>
+<p id="case-ocr-off" class="hidden font-body-sm text-body-sm text-tertiary" data-i18n="cases.ocrOff">ยังไม่ได้เปิด OCR บนเซิร์ฟเวอร์: ไฟล์ภาพสแกนและรูปภาพจะอ่านไม่ได้</p>
+<p class="flex items-start gap-1.5 font-body-sm text-body-sm text-on-surface-variant"><span class="material-symbols-outlined flex-shrink-0" style="font-size:16px">lock</span><span data-i18n="cases.privacy">ไฟล์ที่อัปโหลดจะถูกลบทันทีหลังอ่านข้อความ ระบบเก็บไว้เฉพาะข้อความเพื่อใช้ค้นหา และลบออกทั้งหมดเมื่อลบเอกสารหรือสำนวน ข้อความจะถูกส่งไปประมวลผลบนเซิร์ฟเวอร์ GPU (RunPod) — หลีกเลี่ยงการอัปโหลดข้อมูลส่วนบุคคลที่ไม่จำเป็น</span></p>
+<p id="case-error" class="hidden text-status-error font-code-base text-code-base"></p>
+</div>
+<section class="space-y-2">
+<h3 class="font-label-caps text-label-caps text-on-surface-variant"><span data-i18n="cases.docsHeading">เอกสารในสำนวน</span> - <span id="case-doc-count">0</span></h3>
+<div id="case-docs" class="space-y-2"></div>
+</section>
+<section class="space-y-2">
+<h3 class="font-label-caps text-label-caps text-on-surface-variant" data-i18n="cases.searchHeading">ค้นในสำนวน</h3>
+<form id="case-search-form" class="flex gap-2">
+<label for="case-search-input" class="sr-only" data-i18n="cases.searchHeading">ค้นในสำนวน</label>
+<input id="case-search-input" placeholder="เช่น วันที่ทำสัญญา หรือ จำนวนค่าเสียหายที่เรียก" data-i18n-placeholder="cases.searchPh" class="flex-1 min-w-0 bg-surface text-on-surface border border-outline-variant rounded px-3 py-2 font-body-base text-body-base focus:border-primary focus:ring-1 focus:ring-primary">
+<button id="case-search-btn" type="submit" class="flex-shrink-0 px-4 rounded bg-primary text-on-primary font-code-base text-code-base hover:opacity-90 transition-opacity disabled:opacity-50" data-i18n="cases.searchBtn">ค้น</button>
+</form>
+<div id="case-search-results" class="space-y-2"></div>
+</section>
+</section>
 </div>
 </div>
 <!-- Footer -->

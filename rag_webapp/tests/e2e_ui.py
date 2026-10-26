@@ -102,8 +102,42 @@ def fake_case(docid):
             "long_text": "เนื้อหาคำพิพากษาฉบับเต็มของคดีจำลอง " * 20, "judge": "", "source": ""}
 
 
+def fake_encode(texts, on_done=None):
+    """Bag-of-words stand-in for the encoder: dense = hashed word counts, sparse = {hash(word): 1}."""
+    import hashlib
+    import numpy as np
+    out = []
+    for i, text in enumerate(texts, 1):
+        ids = [int(hashlib.md5(w.encode()).hexdigest(), 16) % 1000 for w in text.split()]
+        dense = np.zeros(64, dtype=np.float32)
+        for t in ids:
+            dense[t % 64] += 1
+        dense /= np.linalg.norm(dense) or 1
+        out.append((dense, {t: 1.0 for t in ids}))
+        if on_done:
+            on_done(i)
+    return out
+
+
+class FakeReranker:
+    def score(self, query, texts):
+        import numpy as np
+        q = set(query.split())
+        return np.array([len(q & set(t.split())) for t in texts], dtype=np.float32)
+
+
+class FakeOCR:
+    def page_text(self, png_bytes, max_tokens=8000):
+        time.sleep(0.3)
+        return "สำเนา โฉนด ที่ดิน เลขที่ 1234 ผู้ถือ กรรมสิทธิ์ นาย ก"
+
+
 def start_fake_backend():
     patches = [
+        patch("server.encode_passages", fake_encode),
+        patch("server.get_ocr", lambda: FakeOCR()),
+        patch.object(server.retrieval_models, "reranker", FakeReranker()),
+        patch("server.UPLOAD_DIR", Path(_tmp.name) / "uploads"),
         patch("server.ollama_request", fake_ollama_request),
         patch("server.ollama_generate_json", fake_generate_json),
         patch("server.ollama_open_stream", lambda model, prompt, timeout=300: (FakeStream(prompt), time.time())),
@@ -301,6 +335,54 @@ def walk(page, shots):
     p.click("#auth-submit")
     expect(p.locator("#auth-screen")).to_be_hidden()
     print("  ok  expired session -> login screen -> back in")
+
+    # ---- case files: create, rename, upload (text + a scan through OCR), search, delete
+    p.locator('#sidenav [data-mode-tab="cases"]').click()
+    expect(p.locator("body")).to_have_attribute("data-mode", "cases")
+    expect(p.locator("#case-empty")).to_be_visible()
+    run.shot("cases-empty")
+    p.click("#case-empty-new")
+    expect(p.locator("#case-detail")).to_be_visible()
+    expect(p.locator("#case-title-input")).to_have_value("สำนวนใหม่")
+    p.fill("#case-title-input", "คดีเช่าที่ดิน")
+    p.press("#case-title-input", "Enter")
+    expect(p.locator("#case-list")).to_contain_text("คดีเช่าที่ดิน")
+    expect(p.locator("#case-ocr-off")).to_be_hidden()  # OCR is on (faked)
+
+    files = Path(_tmp.name) / "e2e-files"
+    files.mkdir(exist_ok=True)
+    (files / "คำฟ้อง.txt").write_text("\n\n".join(["โจทก์ ให้ จำเลย เช่า ที่ดิน ค่าเช่า เดือน ละ 5,000 บาท จำเลย ค้างชำระ ค่าเช่า"] * 20),
+                                      encoding="utf-8")
+    from PIL import Image
+    Image.new("RGB", (600, 800), "white").save(files / "โฉนด.png")
+    (files / "virus.exe").write_bytes(b"MZ")
+    p.set_input_files("#case-file", [str(files / "คำฟ้อง.txt"), str(files / "โฉนด.png"), str(files / "virus.exe")])
+    expect(p.locator("#case-error")).to_contain_text("virus.exe")
+    expect(p.locator("#case-docs [data-doc-id]")).to_have_count(2, timeout=15000)
+    expect(p.locator("#case-docs [data-doc-status]").nth(0)).to_have_text("พร้อมใช้", timeout=15000)
+    expect(p.locator("#case-docs [data-doc-status]").nth(1)).to_have_text("พร้อมใช้", timeout=15000)
+    expect(p.locator("#case-docs")).to_contain_text("OCR 1 หน้า")
+    expect(p.locator("#case-list")).to_contain_text("(2)")
+    run.shot("cases-docs")
+
+    p.fill("#case-search-input", "จำเลย ค้างชำระ ค่าเช่า")
+    p.click("#case-search-btn")
+    expect(p.locator("#case-search-results")).to_contain_text("คำฟ้อง.txt")
+    p.fill("#case-search-input", "โฉนด ที่ดิน กรรมสิทธิ์")
+    p.click("#case-search-btn")
+    expect(p.locator("#case-search-results > div").first).to_contain_text("โฉนด.png")
+    run.shot("cases-search")
+
+    p.locator("#case-docs [data-doc-delete]").first.click()
+    expect(p.locator("#case-docs [data-doc-id]")).to_have_count(1)
+    p.click("#case-delete")
+    expect(p.locator("#case-empty")).to_be_visible()
+    expect(p.locator("#case-list [data-case-id]")).to_have_count(0)
+    p.reload()
+    p.locator('#sidenav [data-mode-tab="cases"]').click()
+    expect(p.locator("#case-count")).to_have_text("0")  # the deletes reached the server
+    assert not any((Path(_tmp.name) / "uploads").glob("*")), "an upload was left on disk"
+    print("  ok  case files: upload, OCR, search, delete")
 
     # ---- log out
     p.click("#settings-btn")

@@ -1440,8 +1440,7 @@ def upload_size_ok(request: Request):
 
 @app.get("/api/cases")
 def cases_list(user=Depends(require_user)):
-    import config as cfg  # rag_pipeline/config.py
-    return {"cases": get_store().list_cases(user["id"]), "ocr": bool(cfg.OCR_ENDPOINT),
+    return {"cases": get_store().list_cases(user["id"]), "ocr": get_ocr() is not None,
             "max_upload_mb": cases_mod.MAX_UPLOAD_BYTES // (1024 * 1024)}
 
 
