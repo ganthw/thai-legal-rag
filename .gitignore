@@ -4,6 +4,7 @@
 !/.gitignore
 !/.env.example
 !/CLAUDE.md
+!/CHANGELOG.md
 !/embedding_index/
 !/rag_pipeline/
 !/rag_webapp/

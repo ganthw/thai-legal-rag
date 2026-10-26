@@ -215,8 +215,13 @@ Advanced/Modular RAG พร้อมกันหลาย request ดู GPU/CPU
 
 ## Git (เริ่ม 2026-10-13)
 
+**การปล่อยเวอร์ชัน (ตกลง 2026-10-26)**: ทุกครั้งที่ถือว่าเวอร์ชันไหนปล่อยให้ใช้แล้ว → อัปเดต `CHANGELOG.md` แล้ว commit ชื่อ
+`Release version X.Y.Z` + annotated tag `vX.Y.Z` ที่ commit นั้น (semver: แก้เล็ก = PATCH, ฟีเจอร์/โครงใหม่ที่ผู้ใช้เดิมใช้ได้เหมือนเดิม = MINOR,
+เปลี่ยนใหญ่ = MAJOR) — งานใหม่ทำบน branch `feat/...` แล้ว merge กลับ `main` ตอนจะปล่อย; ไม่มี remote (ดูประวัติด้วย `git log --graph --all` หรือ `gitk --all`)
+แผนอัปเกรด: 1.1.0 = backend FastAPI, 1.2.0 = แยก JS เป็นโมดูล + build Tailwind, 2.0.0 = อัปโหลดสำนวน + RAG เทียบฎีกา
+
 repo เดียวที่โฟลเดอร์บนสุด (branch `main`) — first commit = สถานะ ณ 2026-10-13 ไม่เก็บประวัติก่อนหน้า
-track แค่ `embedding_index/`, `rag_pipeline/`, `rag_webapp/` + `CLAUDE.md` (allowlist ใน `.gitignore`) — ไม่ track:
+track แค่ `embedding_index/`, `rag_pipeline/`, `rag_webapp/` + `CLAUDE.md`, `CHANGELOG.md` (allowlist ใน `.gitignore`) — ไม่ track:
 `judgments_json/`, ข้อมูลใหญ่ที่สร้างใหม่ได้ (`*/data/`, `rag_pipeline/embeddings/`),
 `rag_webapp/data/app.db` (ข้อมูลผู้ใช้จริง — ห้าม commit เด็ดขาด)
 
