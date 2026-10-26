@@ -104,14 +104,14 @@ class RemoteOCRTests(unittest.TestCase):
     def test_sends_the_image_and_the_official_prompt(self):
         client = MagicMock()
         client.run.return_value = {"choices": [{"message": {"content": "# คำฟ้อง"}}]}
-        ocr = remote_models.RemoteOCR(client, "scb10x/typhoon-ocr1.5-2b")
+        ocr = remote_models.RemoteOCR(client, "typhoon-ai/typhoon-ocr1.5-2b")
         self.assertEqual(ocr.page_text(b"\x89PNGdata"), "# คำฟ้อง")
         job = client.run.call_args.args[0]
         self.assertEqual(job["openai_route"], "/v1/chat/completions")
         content = job["openai_input"]["messages"][0]["content"]
         self.assertTrue(content[0]["image_url"]["url"].startswith("data:image/png;base64,iVBOR"))
         self.assertEqual(content[1]["text"], remote_models.TYPHOON_OCR_PROMPT)
-        self.assertEqual(job["openai_input"]["model"], "scb10x/typhoon-ocr1.5-2b")
+        self.assertEqual(job["openai_input"]["model"], "typhoon-ai/typhoon-ocr1.5-2b")
 
     def test_empty_answer_raises(self):
         client = MagicMock()

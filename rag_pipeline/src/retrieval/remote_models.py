@@ -213,7 +213,7 @@ class RemoteLLM:
 
 
 # Typhoon OCR 1.5 only works with the prompt it was trained on (model card of
-# scb10x/typhoon-ocr1.5-2b), so this is copied verbatim.
+# typhoon-ai/typhoon-ocr1.5-2b), so this is copied verbatim.
 TYPHOON_OCR_PROMPT = """Extract all text from the image.
 
 Instructions:
