@@ -160,14 +160,22 @@ class AuthTests(FreshStoreTestCase):
             with self.subTest(cookie=cookie):
                 self.assertEqual(api(None).get("/api/history", headers={"Cookie": cookie}).status_code, 401)
 
-    def test_page_and_chat_script_are_public(self):
+    def test_page_and_static_files_are_public(self):
         # i18n.js loads before login: the login screen is translated too.
-        for path in ("/", "/chat.js", "/i18n.js"):
+        for path in ("/", "/static/js/app.js", "/static/js/chat.js", "/static/js/i18n.js", "/static/app.css",
+                     "/static/vendor/marked.min.js", "/static/vendor/purify.min.js"):
             with self.subTest(path=path):
                 r = api(None).get(path)
                 self.assertEqual(r.status_code, 200)
                 self.assertEqual(r.headers["cache-control"], "no-cache")
-        self.assertTrue(api(None).get("/chat.js").headers["content-type"].startswith("text/javascript"))
+        self.assertTrue(api(None).get("/static/js/chat.js").headers["content-type"].startswith("text/javascript"))
+        self.assertTrue(api(None).get("/static/app.css").headers["content-type"].startswith("text/css"))
+
+    def test_static_mount_reaches_nothing_else(self):
+        for path in ("/static/../server.py", "/static/..%2Fserver.py", "/static/%2e%2e/data/app.db",
+                     "/static/nope.js", "/static/", "/chat.js"):
+            with self.subTest(path=path):
+                self.assertEqual(api(None).get(path).status_code, 404)
 
 
 # ---------------------------------------------------------------- comparison history API

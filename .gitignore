@@ -23,7 +23,8 @@
 .env.*
 !.env.example
 
-# Python / tooling junk
+# Python / Node / tooling junk
+node_modules/
 __pycache__/
 *.py[cod]
 *.log

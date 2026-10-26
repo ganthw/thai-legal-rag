@@ -69,6 +69,7 @@ Every LLM call is logged to the llm_usage table (user, feature, tokens).
 
 import contextvars
 import json
+import mimetypes
 import os
 import sqlite3
 import sys
@@ -84,6 +85,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parent
 
@@ -151,11 +153,9 @@ from retrieval.remote_models import RemoteModelError  # noqa: E402
 
 SESSION_COOKIE = "rag_session"
 MAX_BODY_BYTES = 20 * 1024 * 1024  # a History import carries whole past runs
-# Served next to index.html (path -> (file, content type)); nothing else on disk is reachable.
-STATIC_FILES = {
-    "/chat.js": ("chat.js", "text/javascript; charset=utf-8"),
-    "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8"),
-}
+# The page's scripts, built CSS and vendored libraries (under /static/); with
+# index.html, nothing else on disk is reachable. frontend/ builds app.css + vendor/.
+STATIC_DIR = ROOT / "static"
 
 _store = None
 _store_lock = threading.Lock()
@@ -1045,14 +1045,18 @@ def index_page():
     return static_file("index.html", "text/html; charset=utf-8")
 
 
-def _static_route(name, media_type):
-    def serve():
-        return static_file(name, media_type)
-    return serve
+class NoCacheStaticFiles(StaticFiles):
+    """Always revalidated (ETag), so a deploy shows up without a hard refresh."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
-for _url, (_name, _media_type) in STATIC_FILES.items():
-    app.add_api_route(_url, _static_route(_name, _media_type), methods=["GET"])
+# Windows can map .js to text/plain in its registry; browsers refuse such scripts.
+mimetypes.add_type("text/javascript", ".js")
+app.mount("/static", NoCacheStaticFiles(directory=STATIC_DIR), name="static")
 
 
 @app.get("/api/health")

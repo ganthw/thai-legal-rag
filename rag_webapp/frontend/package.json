@@ -1,0 +1,18 @@
+{
+  "name": "rag-webapp-frontend",
+  "private": true,
+  "description": "Build step for rag_webapp's page: Tailwind CSS + vendored browser libraries into ../static/",
+  "scripts": {
+    "build": "tailwindcss -c tailwind.config.js -i src/app.css -o ../static/app.css --minify && node copy-vendor.mjs",
+    "watch": "tailwindcss -c tailwind.config.js -i src/app.css -o ../static/app.css --watch"
+  },
+  "dependencies": {
+    "dompurify": "3.1.6",
+    "marked": "12.0.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/container-queries": "0.1.1",
+    "@tailwindcss/forms": "0.5.10",
+    "tailwindcss": "3.4.17"
+  }
+}

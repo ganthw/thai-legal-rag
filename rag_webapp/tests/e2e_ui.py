@@ -1,0 +1,297 @@
+"""
+Browser walk-through of the whole page against the real FastAPI app, with
+the LLM, retrieval and case store faked -- no GPU, Ollama, RunPod or index
+files, and a throwaway database. Drives Chromium through login, chat (with
+a source opened in the case viewer), the comparison dashboard (filters, four
+streamed cards, export, history, STOP), dark theme, English and the phone
+layout, and fails on any JavaScript error or console error.
+
+Not part of `unittest discover` (needs Playwright + its Chromium):
+    pip install playwright && python -m playwright install chromium
+    python tests/e2e_ui.py                 # checks only
+    python tests/e2e_ui.py --shots DIR     # also saves screenshots (compare before/after a UI change)
+"""
+import argparse
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+_tmp = tempfile.TemporaryDirectory()
+os.environ["RAG_ENV_FILE"] = os.devnull
+os.environ["RAG_DB_PATH"] = str(Path(_tmp.name) / "app.db")
+os.environ["RAG_LLM_BACKEND"] = "ollama"
+os.environ.pop("RAG_MODEL_ENDPOINT", None)
+
+import uvicorn  # noqa: E402
+from playwright.sync_api import expect, sync_playwright  # noqa: E402
+
+import server  # noqa: E402
+
+PORT = 8765
+BASE = f"http://127.0.0.1:{PORT}"
+MODEL = "typhoon-test:4b"
+QUESTION = "ลูกจ้างถูกเลิกจ้างโดยไม่มีความผิด ทำงานมา 10 ปี ได้ค่าชดเชยเท่าไร"
+SLOW_QUESTION = "คำถามช้า สำหรับทดสอบปุ่มหยุด"
+
+
+# ---------------------------------------------------------------- fake backend
+def passages(n=3):
+    return [{"docid": str(1001 + i), "case_number": f"คำพิพากษาศาลฎีกาที่ {100 + i}/2560", "year": 2560,
+             "law": "พ.ร.บ.คุ้มครองแรงงาน มาตรา 118", "text": f"ข้อความที่ตรงกับคำถาม ชิ้นที่ {i + 1}",
+             "score": 0.9 - i / 10} for i in range(n)]
+
+
+class FakeStream:
+    """Ollama-style NDJSON stream; `closed` tells whether the server hung up."""
+
+    def __init__(self, prompt):
+        slow = SLOW_QUESTION in prompt
+        words = ["คำตอบ", "จำลอง", " ตาม", "คำพิพากษา", " [1]"] * (12 if slow else 1)
+        self.lines = [json.dumps({"response": w}).encode() + b"\n" for w in words]
+        self.lines.append(json.dumps({"done": True, "eval_count": len(words), "eval_duration": 10**9,
+                                      "prompt_eval_count": 100}).encode() + b"\n")
+        self.delay = 0.25 if slow else 0.02
+        self.closed = False
+
+    def __iter__(self):
+        for line in self.lines:
+            if self.closed:
+                return
+            time.sleep(self.delay)
+            yield line
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def fake_ollama_request(path, payload=None, timeout=120):
+    if path == "/api/tags":
+        return {"models": [{"name": MODEL, "size": 2_500_000_000}]}
+    if path == "/api/ps":
+        return {"models": []}
+    raise AssertionError(f"unexpected Ollama call {path}")
+
+
+def fake_generate_json(model, prompt, retries=2, timeout=120, usage=None):
+    if "sub_queries" in prompt:
+        return {"sub_queries": ["ค่าชดเชยตามอายุงาน", "การเลิกจ้างที่ไม่เป็นธรรม"]}
+    return {"need_retrieval": True, "query": "ค่าชดเชยลูกจ้างทำงาน 10 ปี", "reason": "ถามข้อกฎหมาย"}
+
+
+def fake_retrieve_and_build_prompt(question, gen_model, filters=server.NO_FILTERS):
+    return f"prompt: {question}", passages(filters["top_k"] or 3), {}
+
+
+def fake_case(docid):
+    return {"docid": docid, "case_number": f"คำพิพากษาศาลฎีกาที่ {int(docid) - 901}/2560", "year": 2560,
+            "title": "", "law": "พ.ร.บ.คุ้มครองแรงงาน มาตรา 118", "short_text": "ย่อสั้นของคดีจำลอง",
+            "long_text": "เนื้อหาคำพิพากษาฉบับเต็มของคดีจำลอง " * 20, "judge": "", "source": ""}
+
+
+def start_fake_backend():
+    patches = [
+        patch("server.ollama_request", fake_ollama_request),
+        patch("server.ollama_generate_json", fake_generate_json),
+        patch("server.ollama_open_stream", lambda model, prompt, timeout=300: (FakeStream(prompt), time.time())),
+        patch("server.index_files", lambda: {k: True for k in ("chunks", "docid_index", "chunk_embeddings",
+                                                               "doc_sparse", "judgments_index")}),
+        patch("server.case_store.get", fake_case),
+        patch("chat.retrieve", lambda queries, modules, top_k, year_range, models: passages(top_k)),
+        patch("server.print", lambda *a, **k: None, create=True),  # quiet the access log
+    ]
+    for rag in (server.naive_rag, server.advanced_rag, server.modular_rag):
+        patches.append(patch.object(rag, "retrieve_and_build_prompt", fake_retrieve_and_build_prompt))
+    for p in patches:
+        p.start()
+    server.get_store().create_user("e2e", "e2e-pass1")
+    srv = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=PORT, log_level="warning"))
+    threading.Thread(target=srv.run, daemon=True).start()
+    while not srv.started:
+        time.sleep(0.05)
+    return srv
+
+
+# ---------------------------------------------------------------- walk-through
+class Run:
+    def __init__(self, page, shots):
+        self.page, self.shots, self.step = page, shots, 0
+        self.problems = []
+        page.on("pageerror", lambda e: self.problems.append(f"page error: {e}"))
+        page.on("console", self._console)
+
+    def _console(self, msg):
+        # 401s are expected: the page asks /api/auth/me before login, a wrong password, after logout
+        if msg.type == "error" and "status of 401" not in msg.text:
+            self.problems.append(f"console error: {msg.text}")
+
+    def shot(self, name):
+        self.step += 1
+        if self.shots:
+            self.page.screenshot(path=str(Path(self.shots) / f"{self.step:02d}-{name}.png"),
+                                 animations="disabled", caret="hide")
+        print(f"  ok  {name}")
+
+
+def walk(page, shots):
+    run = Run(page, shots)
+    p = page
+
+    p.goto(BASE + "/")
+    expect(p.locator("#auth-screen")).to_be_visible()
+    expect(p.locator("#auth-fields")).to_be_visible()
+    run.shot("login")
+
+    p.fill("#auth-username", "e2e")
+    p.fill("#auth-password", "wrong-pass")
+    p.click("#auth-submit")
+    expect(p.locator("#auth-error")).to_be_visible()
+    p.fill("#auth-password", "e2e-pass1")
+    p.click("#auth-submit")
+    expect(p.locator("#auth-screen")).to_be_hidden()
+    expect(p.locator("#user-name")).to_have_text("e2e")
+    expect(p.locator("body")).to_have_attribute("data-mode", "chat")
+    expect(p.locator("#chat-model-select")).to_have_value(MODEL)
+    run.shot("chat-empty")
+
+    # ---- chat: one turn that searches, then a source in the case viewer
+    p.fill("#chat-input", QUESTION)
+    p.press("#chat-input", "Enter")
+    expect(p.locator("#chat-messages")).to_contain_text("คำตอบจำลอง ตามคำพิพากษา [1]")
+    expect(p.locator("#chat-messages [data-src-idx]").first).to_be_visible()
+    expect(p.locator("#chat-list")).to_contain_text("ลูกจ้างถูกเลิกจ้าง")
+    run.shot("chat-answer")
+    p.locator("#chat-messages [data-src-idx]").first.click()
+    expect(p.locator("#case-overlay")).to_be_visible()
+    expect(p.locator("#case-body")).to_contain_text("เนื้อหาคำพิพากษาฉบับเต็ม")
+    run.shot("case-viewer")
+    p.click("#case-close")
+    expect(p.locator("#case-overlay")).to_be_hidden()
+
+    # ---- comparison dashboard
+    p.locator('#sidenav [data-mode-tab="compare"]').click()
+    expect(p.locator("body")).to_have_attribute("data-mode", "compare")
+    expect(p.locator("#examples")).to_be_visible()
+    expect(p.locator("#model-select")).to_have_value(MODEL)
+    run.shot("compare-empty")
+
+    p.click('[data-filters-toggle="compare"]')
+    expect(p.locator("#filters-panel")).to_be_visible()
+    p.select_option("#filter-top-k", "2")
+    p.fill("#filter-year-from", "2550")
+    run.shot("filters")
+    p.click("#filters-done")
+    expect(p.locator("#filters-panel")).to_be_hidden()
+
+    p.fill("#global-prompt", QUESTION)
+    p.click("#submit-btn")
+    expect(p.locator("#export-bar")).to_be_visible(timeout=15000)
+    for key in ("nonrag", "naiverag", "advrag", "modrag"):
+        expect(p.locator(f"#card-{key}-body")).to_contain_text("คำตอบจำลอง")
+    expect(p.locator("#card-naiverag-body")).to_contain_text("100/2560")
+    expect(p.locator("#history-list [data-history-id]")).to_have_count(1)
+    run.shot("compare-results")
+
+    with p.expect_download() as dl:
+        p.click("#export-md")
+    md = Path(dl.value.path()).read_text(encoding="utf-8")
+    assert QUESTION in md and "คำตอบจำลอง" in md, "Markdown export misses the run"
+    with p.expect_download() as dl:
+        p.click("#export-json")
+    exported = json.loads(Path(dl.value.path()).read_text(encoding="utf-8"))
+    assert exported["prompt"] == QUESTION, "JSON export misses the run"
+    print("  ok  export markdown + json")
+
+    p.click("#new-compare-btn")
+    expect(p.locator("#global-prompt")).to_have_value("")
+    expect(p.locator("#export-bar")).to_be_hidden()
+    p.locator("#history-list [data-history-open]").first.click()
+    expect(p.locator("#global-prompt")).to_have_value(QUESTION)
+    expect(p.locator("#card-advrag-body")).to_contain_text("คำตอบจำลอง")
+    print("  ok  new comparison + restore from history")
+
+    # STOP while the cards stream
+    p.fill("#global-prompt", SLOW_QUESTION)
+    p.click("#submit-btn")
+    expect(p.locator("#card-nonrag-body")).to_contain_text("คำตอบ", timeout=10000)
+    p.click("#submit-btn")  # now the STOP button
+    expect(p.locator("#history-list [data-history-id]")).to_have_count(2, timeout=10000)
+    expect(p.locator("#submit-btn")).to_be_enabled()
+    run.shot("compare-stopped")
+
+    # ---- settings: dark theme, English
+    p.click("#settings-btn")
+    expect(p.locator("#settings-menu")).to_be_visible()
+    p.click('[data-theme-choice="dark"]')
+    expect(p.locator("html")).to_have_class("dark")
+    p.click('[data-lang-choice="en"]')
+    expect(p.locator("html")).to_have_attribute("lang", "en")
+    p.keyboard.press("Escape")
+    p.mouse.click(5, 5)
+    run.shot("compare-dark-en")
+    p.locator('#sidenav [data-mode-tab="chat"]').click()
+    run.shot("chat-dark-en")
+    p.click("#settings-btn")
+    p.click('[data-theme-choice="light"]')
+    p.click('[data-lang-choice="th"]')
+    p.mouse.click(5, 5)
+
+    # ---- phone layout
+    p.set_viewport_size({"width": 390, "height": 844})
+    p.reload()
+    expect(p.locator("#nav-open")).to_be_visible()
+    run.shot("phone-chat")
+    p.click("#nav-open")
+    expect(p.locator("#sidenav")).to_be_in_viewport()
+    run.shot("phone-nav")
+    p.click("#nav-close")
+
+    # ---- log out
+    p.set_viewport_size({"width": 1366, "height": 900})
+    p.click("#settings-btn")
+    p.click("#logout-btn")
+    expect(p.locator("#auth-screen")).to_be_visible()
+    print("  ok  logout")
+    return run.problems
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
+    parser.add_argument("--shots", help="directory for screenshots")
+    parser.add_argument("--headed", action="store_true", help="show the browser")
+    args = parser.parse_args()
+    if args.shots:
+        Path(args.shots).mkdir(parents=True, exist_ok=True)
+    sys.stdout.reconfigure(encoding="utf-8")
+    srv = start_fake_backend()
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=not args.headed)
+            page = browser.new_page(viewport={"width": 1366, "height": 900}, accept_downloads=True,
+                                    locale="th-TH", color_scheme="light")
+            problems = walk(page, args.shots)
+            browser.close()
+    finally:
+        srv.should_exit = True
+    if problems:
+        print("FAILED:\n  " + "\n  ".join(problems))
+        return 1
+    print("all UI checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,153 @@
+/* rag_webapp page styles (moved here from index.html's inline <style>).
+   Kept before the Tailwind layers on purpose: with the CDN build Tailwind's
+   CSS came after this sheet, and the selectors below were written for that order. */
+/* Theme colours as "r g b" so Tailwind's /<alpha> modifiers keep working; html.dark swaps them */
+:root {
+    --c-status-success: 16 185 129;
+    --c-surface-border: 226 232 240;
+    --c-on-surface-variant: 67 70 85;
+    --c-on-primary: 255 255 255;
+    --c-secondary-container: 208 225 251;
+    --c-background: 247 249 251;
+    --c-error: 186 26 26;
+    --c-on-tertiary-fixed: 54 15 0;
+    --c-tertiary-fixed-dim: 255 181 150;
+    --c-on-secondary-container: 84 100 122;
+    --c-surface-card: 255 255 255;
+    --c-tertiary-fixed: 255 219 205;
+    --c-secondary-fixed: 211 228 254;
+    --c-surface-bright: 247 249 251;
+    --c-inverse-surface: 45 49 51;
+    --c-on-primary-fixed-variant: 0 62 168;
+    --c-on-error: 255 255 255;
+    --c-primary-fixed-dim: 180 197 255;
+    --c-tertiary-container: 188 72 0;
+    --c-on-primary-container: 238 239 255;
+    --c-surface: 247 249 251;
+    --c-on-tertiary-container: 255 237 230;
+    --c-surface-container-lowest: 255 255 255;
+    --c-secondary: 80 95 118;
+    --c-on-error-container: 147 0 10;
+    --c-secondary-fixed-dim: 183 200 225;
+    --c-primary-container: 37 99 235;
+    --c-outline-variant: 195 198 215;
+    --c-inverse-primary: 180 197 255;
+    --c-primary: 0 74 198;
+    --c-on-background: 25 28 30;
+    --c-data-viz-purple: 139 92 246;
+    --c-surface-container-highest: 224 227 229;
+    --c-on-tertiary-fixed-variant: 125 45 0;
+    --c-surface-container-low: 242 244 246;
+    --c-on-secondary: 255 255 255;
+    --c-on-surface: 25 28 30;
+    --c-outline: 115 118 134;
+    --c-on-secondary-fixed: 11 28 48;
+    --c-on-tertiary: 255 255 255;
+    --c-on-primary-fixed: 0 23 75;
+    --c-surface-variant: 224 227 229;
+    --c-surface-dim: 216 218 220;
+    --c-inverse-on-surface: 239 241 243;
+    --c-error-container: 255 218 214;
+    --c-surface-container: 236 238 240;
+    --c-status-error: 239 68 68;
+    --c-surface-container-high: 230 232 234;
+    --c-tertiary: 148 55 0;
+    --c-surface-tint: 0 83 219;
+    --c-data-viz-cyan: 6 182 212;
+    --c-on-secondary-fixed-variant: 56 72 93;
+    --c-primary-fixed: 219 225 255;
+    --src-shared: 219 225 255;
+}
+html.dark {
+    color-scheme: dark;
+    --c-background: 15 18 21;
+    --c-on-background: 225 226 232;
+    --c-surface: 17 20 24;
+    --c-surface-bright: 55 57 62;
+    --c-surface-dim: 17 20 24;
+    --c-surface-card: 26 29 34;
+    --c-surface-container-lowest: 12 14 18;
+    --c-surface-container-low: 25 28 32;
+    --c-surface-container: 29 32 36;
+    --c-surface-container-high: 39 42 47;
+    --c-surface-container-highest: 50 53 58;
+    --c-surface-variant: 46 49 56;
+    --c-surface-border: 45 49 56;
+    --c-on-surface: 225 226 232;
+    --c-on-surface-variant: 195 198 215;
+    --c-outline: 141 144 160;
+    --c-outline-variant: 67 70 85;
+    --c-primary: 180 197 255;
+    --c-on-primary: 0 42 120;
+    --c-primary-container: 40 74 154;
+    --c-on-primary-container: 219 225 255;
+    --c-primary-fixed-dim: 219 225 255;
+    --c-surface-tint: 180 197 255;
+    --c-inverse-primary: 0 74 198;
+    --c-secondary: 183 200 225;
+    --c-on-secondary: 33 49 69;
+    --c-secondary-container: 56 72 93;
+    --c-on-secondary-container: 208 225 251;
+    --c-tertiary: 255 181 150;
+    --c-on-tertiary: 88 29 0;
+    --c-tertiary-container: 125 45 0;
+    --c-on-tertiary-container: 255 219 205;
+    --c-error: 255 180 171;
+    --c-on-error: 105 0 5;
+    --c-error-container: 147 0 10;
+    --c-on-error-container: 255 218 214;
+    --c-status-error: 248 113 113;
+    --c-inverse-surface: 0 0 0;
+    --c-inverse-on-surface: 45 49 51;
+    --src-shared: 37 52 94;
+}
+.material-symbols-outlined {
+    font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+}
+/* Tailwind preflight strips list/heading styles, so markdown answers need their own */
+.md-body > * + * { margin-top: 0.75em; }
+.md-body h1, .md-body h2, .md-body h3, .md-body h4 { font-weight: 600; line-height: 1.4; }
+.md-body h1 { font-size: 1.25em; }
+.md-body h2 { font-size: 1.15em; }
+.md-body h3, .md-body h4 { font-size: 1.05em; }
+.md-body ul { list-style: disc; padding-left: 1.25em; }
+.md-body ol { list-style: decimal; padding-left: 1.5em; }
+.md-body li + li { margin-top: 0.25em; }
+.md-body strong { font-weight: 600; }
+.md-body code { font-family: 'JetBrains Mono', monospace; font-size: 0.9em; background: rgb(var(--c-surface-container-high)); padding: 0.1em 0.3em; border-radius: 0.125rem; }
+.md-body pre { background: rgb(var(--c-surface-container-high)); padding: 0.75em; border-radius: 0.25rem; overflow-x: auto; }
+.md-body pre code { background: none; padding: 0; }
+.md-body blockquote { border-left: 3px solid rgb(var(--c-outline-variant)); padding-left: 0.75em; color: rgb(var(--c-on-surface-variant)); }
+.md-body table { border-collapse: collapse; font-size: 0.9em; }
+.md-body th, .md-body td { border: 1px solid rgb(var(--c-outline-variant)); padding: 0.25em 0.5em; }
+.md-body a { color: rgb(var(--c-primary)); text-decoration: underline; }
+/* Phone-only drawer; scoped so a drawer left open doesn't leave the overlay up after resizing to desktop */
+@media (max-width: 767px) {
+    body.nav-open #sidenav { display: flex; }
+    body.nav-open #nav-overlay { display: block; }
+}
+/* Elements that belong to one mode only (body[data-mode] is set by the mode switch) */
+body[data-mode="compare"] [data-mode-only="chat"], body[data-mode="chat"] [data-mode-only="compare"] { display: none !important; }
+[data-mode-tab][aria-selected="true"] { background: rgb(var(--c-surface-container-lowest)); color: rgb(var(--c-primary)); box-shadow: 0 1px 2px rgb(0 0 0 / 0.12); }
+/* Sidebar mode items look like the other nav items; the active one is highlighted */
+#sidenav button[data-mode-tab][aria-selected="true"], #sidenav button[data-mode-tab][aria-selected="true"]:hover { background: rgb(var(--c-primary-container)); color: rgb(var(--c-on-primary-container)); box-shadow: none; font-weight: 700; }
+/* button + :hover so these outrank Tailwind's hover: utilities, which the CDN injects after this sheet */
+button[data-module][aria-pressed="true"], button[data-module][aria-pressed="true"]:hover,
+button[data-preset][aria-pressed="true"], button[data-preset][aria-pressed="true"]:hover { background: rgb(var(--c-primary)); border-color: rgb(var(--c-primary)); color: rgb(var(--c-on-primary)); }
+[data-theme-choice][aria-pressed="true"], [data-lang-choice][aria-pressed="true"] { background: rgb(var(--c-surface-container-lowest)); color: rgb(var(--c-primary)); box-shadow: 0 1px 2px rgb(0 0 0 / 0.12); }
+[data-chat-id][aria-current="true"], [data-history-id][aria-current="true"] { background: rgb(var(--c-secondary-container)); color: rgb(var(--c-on-surface)); }
+.status-dot { width: 8px; height: 8px; border-radius: 9999px; display: inline-block; background: rgb(var(--c-outline)); flex-shrink: 0; }
+.status-dot[data-state="online"] { background: #10b981; }
+.status-dot[data-state="offline"] { background: #ef4444; }
+/* Sources retrieved by more than one RAG card */
+[data-src-key] { border-radius: 0.25rem; padding: 0.125rem 0.25rem; margin: 0 -0.25rem; transition: background-color 0.15s, box-shadow 0.15s; }
+[data-src-key].src-shared { background: rgb(var(--src-shared)); }
+[data-src-key].src-hover { box-shadow: inset 0 0 0 2px rgb(var(--c-primary)); }
+.src-chip { display: inline-block; margin-left: 0.25rem; padding: 0 0.3rem; border-radius: 0.125rem; font-size: 11px; line-height: 16px; font-weight: 600; color: #fff; vertical-align: 1px; }
+.src-chip[data-card="naive"] { background: #0891b2; }
+.src-chip[data-card="adv"] { background: #7c3aed; }
+.src-chip[data-card="mod"] { background: #943700; }
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
