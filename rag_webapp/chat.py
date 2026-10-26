@@ -129,7 +129,8 @@ def route(message, history, gen_model, generate_json, enabled=True):
 def retrieve(queries, modules, top_k, year_range, models):
     """Cases for the chat, best first. `models` is server.retrieval_models.
     Each query is searched on its own (dense or hybrid, reranked if on), then
-    pooled by the best score each case got across queries."""
+    pooled by the best score each case got across queries; `query` on each
+    result is the one it scored that best for."""
     from pipeline import RetrievalContext
     from retrieval.chunk_dense import chunk_search_doc_level
 
@@ -156,7 +157,7 @@ def retrieve(queries, modules, top_k, year_range, models):
             cands = rerank_candidates(q, cands, ctx.reranker)
         for c in cands:
             if c["docid"] not in pooled or c["score"] > pooled[c["docid"]]["score"]:
-                pooled[c["docid"]] = c
+                pooled[c["docid"]] = {**c, "query": q}
     return sorted(pooled.values(), key=lambda c: -c["score"])[:top_k]
 
 

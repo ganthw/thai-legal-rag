@@ -71,6 +71,7 @@ import contextvars
 import json
 import mimetypes
 import os
+import queue
 import sqlite3
 import sys
 import threading
@@ -224,15 +225,17 @@ def _add_usage(usage, prompt_tokens, completion_tokens):
         usage["completion_tokens"] = usage.get("completion_tokens", 0) + (completion_tokens or 0)
 
 
-def ollama_generate_json(model, prompt, retries=2, timeout=120, usage=None):
+def ollama_generate_json(model, prompt, retries=2, timeout=120, usage=None, max_tokens=None):
     """Like rag_pipeline's ollama_client.generate_json: ask for format=json,
     retry + strip stray code fences on malformed output. `usage` (a dict),
     if given, collects the token counts of every attempt."""
+    options = {**JSON_OPTIONS, "num_predict": max_tokens} if max_tokens else JSON_OPTIONS
+
     def call():
         result = ollama_request(
             "/api/generate",
             {"model": model, "prompt": prompt, "stream": False, "format": "json",
-             "options": JSON_OPTIONS, **GEN_EXTRA},
+             "options": options, **GEN_EXTRA},
             timeout=timeout,
         )
         _add_usage(usage, result.get("prompt_eval_count", 0), result.get("eval_count", 0))
@@ -265,14 +268,15 @@ def ollama_generate(model, prompt, timeout=300):
     return _gen_stats(result, model, result.get("response", ""), time.time() - t0)
 
 
-def ollama_open_stream(model, prompt, timeout=300):
+def ollama_open_stream(model, prompt, timeout=300, max_tokens=None):
     """Start a streaming generation. Connecting happens here (not lazily in
     iter_ollama_stream) so a down Ollama still surfaces as URLError/HTTPError
     before the handler has committed to a 200 streaming response."""
+    options = {**GEN_OPTIONS, "num_predict": max_tokens} if max_tokens else GEN_OPTIONS
     req = urllib.request.Request(
         OLLAMA_HOST + "/api/generate",
         data=json.dumps({"model": model, "prompt": prompt, "stream": True,
-                         "options": GEN_OPTIONS, **GEN_EXTRA}).encode("utf-8"),
+                         "options": options, **GEN_EXTRA}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -339,7 +343,8 @@ def record_usage(source, model, prompt_tokens, completion_tokens, elapsed_sec=No
         print(f"[server] could not record usage: {e}")
 
 
-def llm_generate_json(model, prompt, source):
+def llm_generate_json(model, prompt, source, max_tokens=None):
+    """The reply as parsed JSON; max_tokens defaults to JSON_OPTIONS' short budget."""
     usage = {}
     t0 = time.time()
     if LLM_BACKEND == "runpod":
@@ -347,14 +352,15 @@ def llm_generate_json(model, prompt, source):
         llm = get_remote_llm()
 
         def call():
-            gen = llm.generate(prompt, max_tokens=JSON_OPTIONS["num_predict"],
+            gen = llm.generate(prompt, max_tokens=max_tokens or JSON_OPTIONS["num_predict"],
                                temperature=JSON_OPTIONS["temperature"], json_mode=True)
             _add_usage(usage, gen["prompt_eval_count"], gen["eval_count"])
             return gen["response"]
     try:
         if LLM_BACKEND == "runpod":
             return generate_json_with_retries(call, model, retries=2)
-        return ollama_generate_json(model, prompt, usage=usage)
+        return ollama_generate_json(model, prompt, usage=usage, max_tokens=max_tokens,
+                                    timeout=300 if max_tokens else 120)
     finally:
         record_usage(source, model, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0),
                      round(time.time() - t0, 2))
@@ -371,13 +377,13 @@ def llm_generate(model, prompt, source):
     return gen
 
 
-def llm_open_stream(model, prompt):
+def llm_open_stream(model, prompt, max_tokens=None):
     """(stream, t0). A down backend raises here, before any response is sent."""
     if LLM_BACKEND == "runpod":
-        stream = get_remote_llm().open_stream(prompt, max_tokens=GEN_OPTIONS["num_predict"],
+        stream = get_remote_llm().open_stream(prompt, max_tokens=max_tokens or GEN_OPTIONS["num_predict"],
                                               temperature=GEN_OPTIONS["temperature"])
         return stream, stream.t0
-    return ollama_open_stream(model, prompt)
+    return ollama_open_stream(model, prompt, max_tokens=max_tokens)
 
 
 def iter_llm_stream(stream, model, t0, source):
@@ -1454,7 +1460,7 @@ def case_create(user=Depends(require_user), body=Depends(json_object)):
 
 @app.get("/api/cases/{case_id:int}")
 def case_get(case_id: int, user=Depends(require_user)):
-    return {"case": own_case(user, case_id)}
+    return {"case": own_case(user, case_id), "analysis": get_store().get_case_analysis(user["id"], case_id)}
 
 
 @app.patch("/api/cases/{case_id:int}")
@@ -1523,6 +1529,163 @@ def case_search(case_id: int, user=Depends(llm_quota), body=Depends(json_object)
         return {"results": search_case(user["id"], case_id, query)}
     except (RemoteModelError, RuntimeError) as e:
         raise ApiError(502, str(e)) from None
+
+
+# ---- a case file compared with Supreme Court precedents (rag_pipeline generation/case_analysis.py) ----
+CASE_ANALYSIS_TOP_K = 5
+CASE_ANALYSIS_MODULES = {"router": False, "decompose": False, "hybrid": True, "rerank": True}  # Advanced RAG's search
+
+
+@app.post("/api/cases/{case_id:int}/analyze")
+def case_analyze(case_id: int, user=Depends(llm_quota), body=Depends(json_object)):
+    _current_user_id.set(user["id"])
+    found = own_case(user, case_id)
+    model = body.get("model").strip() if isinstance(body.get("model"), str) else ""
+    if not model:
+        raise ApiError(400, "model is required")
+    try:
+        filters = parse_filters(body.get("filters"))
+    except ValueError as e:
+        raise ApiError(400, str(e)) from None
+    if any(d["status"] not in db.DOC_DONE_STATES for d in found["documents"]):
+        raise ApiError(409, "ยังอ่านเอกสารในสำนวนไม่เสร็จ รอให้ทุกไฟล์พร้อมก่อน")
+    chunks = get_store().case_texts(user["id"], case_id)
+    if not chunks:
+        raise ApiError(400, "สำนวนนี้ยังไม่มีเอกสารที่อ่านข้อความได้")
+    return ndjson_response(case_analysis_events(user["id"], case_id, chunks, model, filters), user["id"])
+
+
+def precedent_record(p):
+    """A pooled search result as the analysis keeps it: the chat's passage
+    fields, the search query that found it, and the case's headnote."""
+    record = chat_mod.passage_record(p)
+    record["query"] = p.get("query", "")
+    try:
+        full = case_store.get(record["docid"]) if record["docid"] else None
+    except Exception as e:  # noqa: BLE001 -- the matched chunk alone still works
+        print(f"[case-analysis] no headnote for {record['docid']}: {e}")
+        full = None
+    record["short_text"] = (full or {}).get("short_text", "")
+    return record
+
+
+def _summarize_in_background(texts, llm_json):
+    """Runs the map-reduce summary on its own thread so its progress can be
+    streamed: yields ("progress", done, total) ... then ("summary", dict),
+    or raises what the summary raised."""
+    from generation.case_analysis import summarize
+    events = queue.Queue()
+
+    def work():
+        try:
+            events.put(("summary", summarize(texts, llm_json, on_progress=lambda d, n: events.put(("progress", d, n)))))
+        except BaseException as e:  # noqa: BLE001 -- handed to the stream
+            events.put(("error", e))
+
+    threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True).start()
+    while True:
+        item = events.get()
+        if item[0] == "error":
+            raise item[1]
+        yield item
+        if item[0] == "summary":
+            return
+
+
+def case_analysis_events(user_id, case_id, chunks, model, filters):
+    """NDJSON events: stage (summarize, with the map calls' progress), summary,
+    stage (search), retrieval, stage (compare), token..., then done with the
+    saved analysis -- or error. Once there is a summary the analysis is saved
+    however it ends (also stopped mid-way, like a chat reply), replacing the
+    case's previous one; failing before that leaves the previous one alone."""
+    from generation import case_analysis as ca
+    texts, truncated = ca.batches(chunks)
+    meta = {"model": model, "filters": filters, "documents": sorted({c["document_id"] for c in chunks}),
+            "truncated": truncated, "parts": len(texts)}
+
+    def llm_json(prompt, max_tokens, source):  # map calls run on pool threads: carry the user along
+        token = _current_user_id.set(user_id)
+        try:
+            return llm_generate_json(model, prompt, source, max_tokens=max_tokens)
+        finally:
+            _current_user_id.reset(token)
+
+    parts = []
+    t0 = time.time()
+    try:
+        yield {"type": "stage", "stage": "summarize", "done": 0, "total": len(texts), "truncated": truncated}
+        for item in _summarize_in_background(texts, llm_json):
+            if item[0] == "progress":
+                yield {"type": "stage", "stage": "summarize", "done": item[1], "total": item[2], "truncated": truncated}
+            else:
+                meta["summary"] = item[1]
+        meta["summary_elapsed_sec"] = round(time.time() - t0, 2)
+        yield {"type": "summary", "summary": meta["summary"], "elapsed_sec": meta["summary_elapsed_sec"]}
+
+        yield {"type": "stage", "stage": "search"}
+        t1 = time.time()
+        meta["queries"] = ca.search_queries(meta["summary"])
+        top_k = filters["top_k"] or CASE_ANALYSIS_TOP_K
+        found = ca.interleave([chat_mod.retrieve([q], CASE_ANALYSIS_MODULES, top_k, year_range_of(filters),
+                                                 retrieval_models) for q in meta["queries"]], top_k)
+        passages = [precedent_record(p) for p in found]
+        query_of = {p["docid"]: p["query"] for p in passages}
+        meta["retrieved"] = [dict(r, query=query_of.get(r["docid"], "")) for r in display_sources(passages)]
+        meta["retrieval_elapsed_sec"] = round(time.time() - t1, 2)
+        yield {"type": "retrieval", "queries": meta["queries"], "retrieved": meta["retrieved"],
+               "retrieval_elapsed_sec": meta["retrieval_elapsed_sec"]}
+
+        if passages:
+            yield {"type": "stage", "stage": "compare"}
+            precedents_prompt, outlook_prompt = ca.build_compare_prompts(meta["summary"], passages)
+            meta.update(elapsed_sec=0.0, eval_count=0, cut_off=False)
+            for step, source in ((0, "case_compare"), (1, "case_outlook")):
+                if step == 1:
+                    comparison = "".join(parts)
+                    parts.append("\n\n")
+                    yield {"type": "token", "text": "\n\n"}
+                    prompt = outlook_prompt(comparison)
+                else:
+                    prompt = precedents_prompt
+                resp, t_gen = llm_open_stream(model, prompt, max_tokens=ca.COMPARE_MAX_TOKENS)
+                with resp:
+                    for kind, payload in iter_llm_stream(resp, model, t_gen, source):
+                        if kind == "token":
+                            parts.append(payload)
+                            yield {"type": "token", "text": payload}
+                        else:
+                            meta["elapsed_sec"] = round(meta["elapsed_sec"] + (payload.get("elapsed_sec") or 0), 2)
+                            meta["eval_count"] += payload.get("eval_count") or 0
+                            meta["tokens_per_sec"] = payload.get("tokens_per_sec")
+                            # ran out of room mid-answer
+                            meta["cut_off"] |= (payload.get("eval_count") or 0) >= ca.COMPARE_MAX_TOKENS
+        else:
+            parts.append("ไม่พบคำพิพากษาศาลฎีกาที่ใกล้เคียงกับสำนวนนี้"
+                         + (" ในช่วงปีที่เลือก" if year_range_of(filters) else ""))
+    except GeneratorExit:
+        if "summary" in meta:
+            meta.update(stopped=True, error="หยุดการวิเคราะห์แล้ว", total_elapsed_sec=round(time.time() - t0, 2))
+            get_store().save_case_analysis(case_id, "".join(parts), meta)
+        print("[server] case analysis client disconnected")
+        raise
+    except urllib.error.HTTPError as e:
+        meta["error"] = f"Ollama returned {e.code}: {e.read().decode('utf-8', 'ignore')}"
+    except (urllib.error.URLError, ConnectionRefusedError, RemoteModelError) as e:
+        meta["error"] = llm_unreachable_message(e)
+    except Exception as e:  # noqa: BLE001 -- the 200 is already sent, report in-band
+        traceback.print_exc()
+        meta["error"] = str(e)
+
+    meta["total_elapsed_sec"] = round(time.time() - t0, 2)
+    if "summary" not in meta:
+        yield {"type": "error", "error": meta["error"], "analysis": None}
+        return
+    get_store().save_case_analysis(case_id, "".join(parts), meta)
+    saved = get_store().get_case_analysis(user_id, case_id)
+    if meta.get("error"):
+        yield {"type": "error", "error": meta["error"], "analysis": saved}
+    else:
+        yield {"type": "done", "analysis": saved}
 
 
 # ---- the four comparison cards ----

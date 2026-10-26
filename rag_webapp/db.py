@@ -120,6 +120,12 @@ CREATE TABLE IF NOT EXISTS case_chunks (
     sparse TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS case_chunks_case ON case_chunks(case_id, document_id, seq);
+CREATE TABLE IF NOT EXISTS case_analyses (
+    case_id INTEGER PRIMARY KEY REFERENCES cases(id) ON DELETE CASCADE,
+    created_at REAL NOT NULL,
+    content TEXT NOT NULL,
+    meta TEXT
+);
 """
 
 DOC_COLUMNS = ("id, filename, kind, size_bytes, status, progress, detail, pages, ocr_pages, chars, error, "
@@ -412,6 +418,36 @@ class Store:
                 "WHERE k.case_id = ? AND c.user_id = ? AND d.status = 'ready' ORDER BY k.document_id, k.seq",
                 (case_id, user_id)).fetchall()
         return [dict(r, sparse={int(t): w for t, w in json.loads(r["sparse"]).items()}) for r in rows]
+
+    def case_texts(self, user_id, case_id):
+        """The text of every chunk of the case's ready documents, in reading
+        order, without the vectors: [{document_id, filename, seq, page, text}]."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT k.document_id, d.filename, k.seq, k.page, k.text "
+                "FROM case_chunks k JOIN case_documents d ON d.id = k.document_id JOIN cases c ON c.id = k.case_id "
+                "WHERE k.case_id = ? AND c.user_id = ? AND d.status = 'ready' ORDER BY k.document_id, k.seq",
+                (case_id, user_id)).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_case_analysis(self, case_id, content, meta):
+        """The case's comparison with precedents; a newer one replaces it.
+        False when the case was deleted meanwhile."""
+        with self._connect() as conn:
+            if conn.execute("SELECT 1 FROM cases WHERE id = ?", (case_id,)).fetchone() is None:
+                return False
+            conn.execute("INSERT OR REPLACE INTO case_analyses (case_id, created_at, content, meta) VALUES (?, ?, ?, ?)",
+                         (case_id, time.time(), content, _dumps(meta)))
+            return True
+
+    def get_case_analysis(self, user_id, case_id):
+        """{created_at, content, meta} of the case's latest analysis, or None."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT a.created_at, a.content, a.meta FROM case_analyses a "
+                               "JOIN cases c ON c.id = a.case_id WHERE a.case_id = ? AND c.user_id = ?",
+                               (case_id, user_id)).fetchone()
+        return None if row is None else {"created_at": row["created_at"], "content": row["content"],
+                                         "meta": _loads(row["meta"])}
 
     def fail_unfinished_documents(self, message):
         """At startup: documents a restart interrupted can't resume (their

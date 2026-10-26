@@ -86,7 +86,15 @@ def fake_ollama_request(path, payload=None, timeout=120):
     raise AssertionError(f"unexpected Ollama call {path}")
 
 
-def fake_generate_json(model, prompt, retries=2, timeout=120, usage=None):
+CASE_SUMMARY = {"case_type": "แพ่ง - เช่าทรัพย์", "facts": "จำเลยเช่าที่ดินของโจทก์และค้างชำระค่าเช่า",
+                "issues": ["ผู้เช่าค้างชำระค่าเช่า ผู้ให้เช่าบอกเลิกสัญญาเช่าได้หรือไม่"], "laws": ["ป.พ.พ. มาตรา 560"]}
+
+
+def fake_generate_json(model, prompt, retries=2, timeout=120, usage=None, max_tokens=None):
+    if '"case_type"' in prompt:  # the case summary
+        return CASE_SUMMARY
+    if '"claims"' in prompt:  # a map call over part of a case
+        return {"facts": ["ค้างชำระค่าเช่า"], "claims": [], "issues": [], "laws": []}
     if "sub_queries" in prompt:
         return {"sub_queries": ["ค่าชดเชยตามอายุงาน", "การเลิกจ้างที่ไม่เป็นธรรม"]}
     return {"need_retrieval": True, "query": "ค่าชดเชยลูกจ้างทำงาน 10 ปี", "reason": "ถามข้อกฎหมาย"}
@@ -140,7 +148,7 @@ def start_fake_backend():
         patch("server.UPLOAD_DIR", Path(_tmp.name) / "uploads"),
         patch("server.ollama_request", fake_ollama_request),
         patch("server.ollama_generate_json", fake_generate_json),
-        patch("server.ollama_open_stream", lambda model, prompt, timeout=300: (FakeStream(prompt), time.time())),
+        patch("server.ollama_open_stream", lambda model, prompt, timeout=300, max_tokens=None: (FakeStream(prompt), time.time())),
         patch("server.index_files", lambda: {k: True for k in ("chunks", "docid_index", "chunk_embeddings",
                                                                "doc_sparse", "judgments_index")}),
         patch("server.case_store.get", fake_case),
@@ -373,8 +381,31 @@ def walk(page, shots):
     expect(p.locator("#case-search-results > div").first).to_contain_text("โฉนด.png")
     run.shot("cases-search")
 
+    # compare the case with precedents: summary, the judgments found, the streamed comparison; kept per case
+    expect(p.locator("#case-analyze-btn")).to_be_enabled()
+    expect(p.locator("#case-analyze-btn")).to_have_text("balanceวิเคราะห์สำนวน")
+    p.click("#case-analyze-btn")
+    expect(p.locator("#case-analysis")).to_contain_text("สรุปสำนวน")
+    expect(p.locator("#case-analysis")).to_contain_text(CASE_SUMMARY["issues"][0])
+    expect(p.locator("#case-analysis [data-precedent]")).to_have_count(server.CASE_ANALYSIS_TOP_K)
+    expect(p.locator("#case-analysis [data-analysis-answer]")).to_contain_text("คำตอบจำลอง")
+    expect(p.locator("#case-analysis")).to_contain_text("ไม่ใช่ความเห็นทางกฎหมาย")
+    expect(p.locator("#case-analyze-btn")).to_contain_text("วิเคราะห์ใหม่")
+    expect(p.locator("#case-analysis-stale")).to_be_hidden()
+    run.shot("cases-analysis")
+    p.locator("#case-analysis [data-precedent]").first.click()
+    expect(p.locator("#case-overlay")).to_be_visible()
+    expect(p.locator("#case-title")).to_have_text("คำพิพากษาศาลฎีกาที่ 100/2560")
+    p.click("#case-close")
+    p.reload()
+    p.locator('#sidenav [data-mode-tab="cases"]').click()
+    p.locator("#case-list [data-case-open]").first.click()
+    expect(p.locator("#case-analysis [data-analysis-answer]")).to_contain_text("คำตอบจำลอง")
+    print("  ok  case vs precedents: summary, judgments, comparison, kept after reload")
+
     p.locator("#case-docs [data-doc-delete]").first.click()
     expect(p.locator("#case-docs [data-doc-id]")).to_have_count(1)
+    expect(p.locator("#case-analysis-stale")).to_be_visible()  # the analysis read a document that's gone
     p.click("#case-delete")
     expect(p.locator("#case-empty")).to_be_visible()
     expect(p.locator("#case-list [data-case-id]")).to_have_count(0)

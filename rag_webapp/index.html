@@ -240,6 +240,15 @@
 <h3 class="font-label-caps text-label-caps text-on-surface-variant"><span data-i18n="cases.docsHeading">เอกสารในสำนวน</span> - <span id="case-doc-count">0</span></h3>
 <div id="case-docs" class="space-y-2"></div>
 </section>
+<section class="space-y-3">
+<div class="flex flex-wrap items-center justify-between gap-2">
+<h3 class="font-label-caps text-label-caps text-on-surface-variant" data-i18n="cases.analysisHeading">เทียบกับคำพิพากษาศาลฎีกา</h3>
+<button id="case-analyze-btn" type="button" class="flex items-center gap-1.5 px-4 py-2 rounded bg-primary text-on-primary font-code-base text-code-base hover:opacity-90 transition-opacity disabled:opacity-50"><span class="material-symbols-outlined" style="font-size:18px" data-analyze-icon>balance</span><span data-analyze-label>วิเคราะห์สำนวน</span></button>
+</div>
+<p id="case-analysis-hint" class="font-body-sm text-body-sm text-on-surface-variant" data-i18n="cases.analysisHint">สรุปข้อเท็จจริงและประเด็นจากเอกสารทั้งหมดในสำนวน ค้นคำพิพากษาศาลฎีกาที่ใกล้เคียง แล้วเปรียบเทียบให้ทีละเรื่อง</p>
+<p id="case-analysis-stale" class="hidden font-body-sm text-body-sm text-tertiary" data-i18n="cases.analysisStale">เอกสารในสำนวนเปลี่ยนไปหลังการวิเคราะห์ครั้งนี้ กดวิเคราะห์ใหม่เพื่อให้ผลตรงกับเอกสารปัจจุบัน</p>
+<div id="case-analysis" class="space-y-3"></div>
+</section>
 <section class="space-y-2">
 <h3 class="font-label-caps text-label-caps text-on-surface-variant" data-i18n="cases.searchHeading">ค้นในสำนวน</h3>
 <form id="case-search-form" class="flex gap-2">

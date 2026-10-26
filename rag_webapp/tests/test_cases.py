@@ -27,6 +27,7 @@ import server  # noqa: E402  (puts rag_pipeline/src on sys.path)
 import cases  # noqa: E402
 import db  # noqa: E402
 from retrieval.case_files import chunk_pages, search_chunks  # noqa: E402
+from generation.case_analysis import COMPARE_MAX_TOKENS  # noqa: E402
 from test_server import api  # noqa: E402
 
 
@@ -261,7 +262,7 @@ class DocumentJobTests(TempDirTestCase):
 
 # ---------------------------------------------------------------- API
 
-class CaseApiTests(TempDirTestCase):
+class CaseApiBase(TempDirTestCase):
     def setUp(self):
         super().setUp()
         fast_hash = patch("db.PBKDF2_ITERATIONS", 1000)
@@ -290,6 +291,8 @@ class CaseApiTests(TempDirTestCase):
         return api(user or self.alice).post(f"/api/cases/{case_id}/documents", files={"file": (name, data)},
                                             data={k: str(v).lower() for k, v in form.items()})
 
+
+class CaseApiTests(CaseApiBase):
     def test_create_list_rename_delete_and_ownership(self):
         cid = api(self.alice).post("/api/cases", json={}).json()["case"]["id"]
         listed = api(self.alice).get("/api/cases").json()
@@ -339,6 +342,190 @@ class CaseApiTests(TempDirTestCase):
         cid = self.store.create_case(self.alice["id"], "คดี")["id"]
         r = self.upload(cid, "../../server.py.txt", "ข้อความ".encode())
         self.assertEqual(r.json()["document"]["filename"], "server.py.txt")
+
+
+# ---------------------------------------------------------------- case vs precedents
+
+SUMMARY = {"case_type": "แพ่ง - เช่า", "facts": "ผู้เช่าค้างค่าเช่าสามเดือน ผู้ให้เช่าบอกเลิกสัญญา",
+           "issues": ["ผู้เช่าค้างค่าเช่าสามเดือน ผู้ให้เช่าบอกเลิกสัญญาเช่าได้หรือไม่"], "laws": ["ป.พ.พ. มาตรา 560"]}
+
+
+def fake_llm_json(model, prompt, source, max_tokens=None):
+    if source == "case_map":
+        return {"facts": ["ค้างค่าเช่า"], "claims": [], "issues": ["บอกเลิกสัญญา"], "laws": []}
+    return SUMMARY
+
+
+def fake_precedents(queries, modules, top_k, year_range, models):
+    return [{"docid": "11", "case_number": "1234/2560", "year": 2560, "law": "มาตรา 560", "text": "ค้างค่าเช่า",
+             "score": 0.9, "query": queries[0]},
+            {"docid": "13", "case_number": "1234/2560", "year": 2560, "law": "มาตรา 560", "text": "ค้างค่าเช่า",
+             "score": 0.8, "query": queries[0]},  # the same judgment again under another docid
+            {"docid": "12", "case_number": "77/2555", "year": 2555, "law": "", "text": "บอกเลิก", "score": 0.5,
+             "query": queries[-1]}][:top_k]
+
+
+class FakeStream:
+    def __init__(self, prompt):
+        self.prompt = prompt
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def fake_tokens(resp, model, t0, source):
+    for piece in ("## ฎีกาที่ใกล้เคียง\n", "### [1] ฎีกาที่ 1234/2560"):
+        yield "token", piece
+    yield "done", {"elapsed_sec": 1.0, "tokens_per_sec": 30.0, "eval_count": 12}
+
+
+def events_of(response):
+    import json
+    return [json.loads(line) for line in response.text.splitlines() if line.strip()]
+
+
+class CaseAnalysisTests(CaseApiBase):
+    def setUp(self):
+        super().setUp()
+        self.prompts = []
+
+        def open_stream(model, prompt, max_tokens=None):
+            self.prompts.append((prompt, max_tokens))
+            return FakeStream(prompt), 0.0
+
+        for p in (patch("server.llm_generate_json", side_effect=fake_llm_json),
+                  patch("server.llm_open_stream", side_effect=open_stream),
+                  patch("server.iter_llm_stream", side_effect=fake_tokens),
+                  patch("chat.retrieve", side_effect=fake_precedents),
+                  patch.object(server.case_store, "get", side_effect=lambda docid: {"short_text": f"หลักของคดี {docid}"})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.cid = self.store.create_case(self.alice["id"], "คดีเช่า")["id"]
+
+    def add_text(self, text="ผู้เช่า ค้างชำระ ค่าเช่า สาม เดือน"):
+        r = self.upload(self.cid, "คำฟ้อง.txt", text.encode())
+        self.assertEqual(r.status_code, 200)
+        return r.json()["document"]["id"]
+
+    def analyze(self, user=None, **body):
+        return api(user or self.alice).post(f"/api/cases/{self.cid}/analyze", json={"model": "m", **body})
+
+    def test_streams_summary_precedents_comparison_and_saves_it(self):
+        doc_id = self.add_text()
+        r = self.analyze()
+        self.assertEqual(r.status_code, 200)
+        evs = events_of(r)
+        self.assertEqual([e["type"] for e in evs],
+                         ["stage", "summary", "stage", "retrieval", "stage"] + ["token"] * 5 + ["done"])
+        self.assertEqual(evs[0], {"type": "stage", "stage": "summarize", "done": 0, "total": 1, "truncated": False})
+        self.assertEqual(evs[1]["summary"], SUMMARY)
+        self.assertEqual([x["case_number"] for x in evs[3]["retrieved"]], ["1234/2560", "77/2555"])
+        self.assertEqual(evs[3]["retrieved"][0]["query"], SUMMARY["issues"][0])
+        self.assertEqual(evs[3]["queries"][0], SUMMARY["issues"][0])
+        saved = evs[-1]["analysis"]
+        part = "## ฎีกาที่ใกล้เคียง\n### [1] ฎีกาที่ 1234/2560"
+        self.assertEqual(saved["content"], part + "\n\n" + part)  # the precedents call, then the outlook call
+        self.assertEqual(saved["meta"]["documents"], [doc_id])
+        self.assertEqual(saved["meta"]["summary"], SUMMARY)
+        self.assertEqual(len(self.prompts), 2)
+        self.assertIn(part, self.prompts[1][0])  # the outlook call reads the comparison written before it
+        self.assertEqual([c.args[3] for c in server.iter_llm_stream.call_args_list], ["case_compare", "case_outlook"])
+        self.assertEqual(saved["meta"]["eval_count"], 24)
+        prompt, max_tokens = self.prompts[0]
+        self.assertIn(SUMMARY["facts"], prompt)
+        self.assertIn("สาระสำคัญ: หลักของคดี 11", prompt)
+        self.assertEqual(prompt.count("1234/2560"), 1)  # a duplicate judgment is compared once
+        self.assertIn("[2] คำพิพากษาศาลฎีกาที่ 77/2555", prompt)
+        self.assertFalse(saved["meta"]["cut_off"])
+        self.assertEqual(max_tokens, COMPARE_MAX_TOKENS)
+        got = api(self.alice).get(f"/api/cases/{self.cid}").json()
+        self.assertEqual(got["analysis"]["content"], saved["content"])
+        self.assertIsNone(api(self.alice).get(f"/api/cases/{self.store.create_case(self.alice['id'], 'x')['id']}")
+                          .json()["analysis"])
+
+    def test_an_answer_that_hits_the_token_cap_is_marked_cut_off(self):
+        self.add_text()
+
+        def capped(resp, model, t0, source):
+            yield "token", "ยาวมาก"
+            yield "done", {"elapsed_sec": 1.0, "tokens_per_sec": 30.0, "eval_count": COMPARE_MAX_TOKENS}
+
+        with patch("server.iter_llm_stream", side_effect=capped):
+            evs = events_of(self.analyze())
+        self.assertTrue(evs[-1]["analysis"]["meta"]["cut_off"])
+
+    def test_top_k_and_years_reach_the_search(self):
+        self.add_text()
+        with patch("chat.retrieve", side_effect=fake_precedents) as retrieve:
+            evs = events_of(self.analyze(filters={"top_k": 1, "year_from": 2550, "year_to": 2560}))
+        queries = evs[3]["queries"]
+        self.assertEqual([c.args[0] for c in retrieve.call_args_list], [[q] for q in queries])  # one search per query
+        _queries, modules, top_k, year_range, _models = retrieve.call_args.args
+        self.assertEqual((top_k, year_range), (1, (2550, 2560)))
+        self.assertEqual(modules, server.CASE_ANALYSIS_MODULES)
+        self.assertEqual(len(evs[3]["retrieved"]), 1)
+
+    def test_long_case_is_mapped_in_parts(self):
+        long = "\n\n".join(["ผู้เช่า ค้างชำระ ค่าเช่า " * 20] * 40)  # well over one map batch
+        self.add_text(long)
+        evs = events_of(self.analyze())
+        stages = [e for e in evs if e["type"] == "stage" and e["stage"] == "summarize"]
+        self.assertGreater(stages[0]["total"], 1)
+        self.assertEqual(stages[-1]["done"], stages[-1]["total"])
+        sources = [c.args[2] for c in server.llm_generate_json.call_args_list]
+        self.assertEqual(sources.count("case_map"), stages[0]["total"])
+        self.assertEqual(sources[-1], "case_summary")
+
+    def test_validation_and_ownership(self):
+        self.assertEqual(self.analyze().status_code, 400)  # nothing readable yet
+        self.add_text()
+        self.assertEqual(self.analyze(user=self.bob).status_code, 404)
+        self.assertEqual(api(self.alice).post(f"/api/cases/{self.cid}/analyze", json={}).status_code, 400)
+        self.assertEqual(self.analyze(filters={"top_k": 99}).status_code, 400)
+        self.store.add_document(self.cid, "ยังอ่านอยู่.pdf", "pdf", 10)  # queued, never processed
+        self.assertEqual(self.analyze().status_code, 409)
+
+    def test_failing_before_a_summary_keeps_the_previous_analysis(self):
+        self.add_text()
+        self.store.save_case_analysis(self.cid, "ผลเดิม", {"summary": SUMMARY})
+        with patch("server.llm_generate_json", side_effect=RuntimeError("LLM down")):
+            evs = events_of(self.analyze())
+        self.assertEqual(evs[-1]["type"], "error")
+        self.assertIn("LLM down", evs[-1]["error"])
+        self.assertIsNone(evs[-1]["analysis"])
+        self.assertEqual(self.store.get_case_analysis(self.alice["id"], self.cid)["content"], "ผลเดิม")
+
+    def test_no_precedents_found_says_so_without_the_llm(self):
+        self.add_text()
+        with patch("chat.retrieve", return_value=[]):
+            evs = events_of(self.analyze())
+        self.assertEqual(evs[-1]["type"], "done")
+        self.assertIn("ไม่พบคำพิพากษา", evs[-1]["analysis"]["content"])
+        self.assertEqual(self.prompts, [])
+
+    def test_stop_mid_comparison_saves_what_was_written(self):
+        self.add_text()
+        chunks = self.store.case_texts(self.alice["id"], self.cid)
+        events = server.case_analysis_events(self.alice["id"], self.cid, chunks, "m", server.NO_FILTERS)
+        for ev in events:
+            if ev["type"] == "token":
+                break
+        events.close()  # what the server does when the browser stops reading
+        saved = self.store.get_case_analysis(self.alice["id"], self.cid)
+        self.assertEqual(saved["content"], "## ฎีกาที่ใกล้เคียง\n")
+        self.assertTrue(saved["meta"]["stopped"])
+
+    def test_store_scopes_and_cascades(self):
+        self.store.save_case_analysis(self.cid, "ผล", {})
+        self.assertIsNone(self.store.get_case_analysis(self.bob["id"], self.cid))
+        self.store.save_case_analysis(self.cid, "ผลใหม่", {})
+        self.assertEqual(self.store.get_case_analysis(self.alice["id"], self.cid)["content"], "ผลใหม่")
+        self.store.delete_case(self.alice["id"], self.cid)
+        self.assertFalse(self.store.save_case_analysis(self.cid, "หลังลบ", {}))
+        self.assertIsNone(self.store.get_case_analysis(self.alice["id"], self.cid))
 
 
 if __name__ == "__main__":

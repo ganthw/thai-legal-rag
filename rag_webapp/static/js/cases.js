@@ -5,6 +5,7 @@ import { t, escapeHtml as esc } from './util.js';
 import { api, reportUnauthorized } from './api.js';
 import { currentUser, onLogin } from './auth.js';
 import { currentMode, onModeChange } from './mode.js';
+import { showAnalysis, documentsChanged } from './case-analysis.js';
 
 var listEl = document.getElementById('case-list');
 var countEl = document.getElementById('case-count');
@@ -90,6 +91,7 @@ function openCase(id) {
     current = d.case;
     renderList();
     renderDetail();
+    showAnalysis(current, d.analysis);
     schedulePoll();
   }).catch(function (e) { showError(t('cases.loadFailed', { e: e.message })); });
 }
@@ -105,7 +107,7 @@ function newCase() {
 }
 
 function deleteCase(id) {
-  if (current && current.id === id) { current = null; renderDetail(); }
+  if (current && current.id === id) { current = null; renderDetail(); showAnalysis(null, null); }
   cases = cases.filter(function (c) { return c.id !== id; });
   renderList();
   api('/api/cases/' + id, { method: 'DELETE' }).catch(function (e) {
@@ -161,6 +163,7 @@ function renderDocs() {
   docsEl.innerHTML = docs.length || pending.length
     ? docs.map(docRow).join('') + pending.join('')
     : '<p class="font-body-sm text-body-sm text-on-surface-variant">' + esc(t('cases.noDocs')) + '</p>';
+  documentsChanged(current);
 }
 
 docsEl.addEventListener('click', function (e) {

@@ -86,14 +86,20 @@ config.py                    รวม path ไปยัง judgments_json/ แ�
 src/rag_modules.py           ModuleConfig = flag ของแต่ละ module — rag_webapp ใช้ตัวนี้
 src/pipeline.py              retrieve()/generate() spine กลาง
 src/retrieval/               dense.py, chunk_dense.py, sparse.py, hybrid_fusion.py, rerank.py, query_rewrite.py
-                             + remote_models.py (client เรียก query encoder + reranker บน GPU endpoint)
+                             + remote_models.py (client เรียก query encoder + reranker + LLM บน GPU endpoint, RemoteOCR บน endpoint OCR)
+                             + case_files.py (chunk + ค้น hybrid ในสำนวนที่ผู้ใช้อัปโหลด — เก็บใน SQLite ไม่ใช้ FAISS)
                              + สคริปต์ build: chunk_builder.py, build_chunk_embeddings.py, merge_chunk_embeddings.py, build_doc_sparse.py
 src/generation/              generate_answer.py, prompts.py
+                             + case_analysis.py (2026-10-27): เทียบสำนวนกับฎีกา — สรุปสำนวนแบบ map-reduce (ช่วงละ ~6,000 ตัวอักษร,
+                               map ขนาน 4, สำนวนสั้นข้าม map, ยาวเกิน 16 ช่วงอ่านแค่ส่วนต้น) → ประเด็น ≤4 + ข้อเท็จจริงเป็นคำค้น →
+                               interleave ผลค้นทีละประเด็น (ไม่งั้นประเด็นเดียวกินทุกที่ เพราะคะแนน rerank ~1.0 เท่ากันหมด) →
+                               เขียนเทียบ 2 call (รายฎีกา แล้ว แนวโน้ม+ข้อเท็จจริงที่ควรตรวจ) เพราะ worker จำกัด 2048 token/call
 worker/                      RunPod Serverless worker ตัวเดียวรวม 3 อย่าง (handler.py + llm.py + Dockerfile):
                              query encoder (dense+sparse) + reranker + LLM (vLLM 0.31, streaming) — cold start ครั้งเดียว
                              — เปิดใช้ด้วย env `RAG_MODEL_ENDPOINT` + `RUNPOD_API_KEY` (+ `RAG_LLM_BACKEND=runpod`); index ยังอยู่ local เสมอ
                              (ทดสอบ 2026-10-17: ผลค้น local vs remote ตรงกัน 100%, ฝั่ง server ไม่ import torch, RAM ~5–8GB)
-tests/test_remote_models.py  RunPod client/polling/streaming/cancel, encoder cache, worker input validation (28 tests)
+tests/test_remote_models.py  RunPod client/polling/streaming/cancel, encoder cache, worker input validation, OCR
+tests/test_case_analysis.py  map-reduce สรุปสำนวน, คำค้น, interleave, prompt เทียบฎีกา (รวมทั้งโฟลเดอร์ 47 tests)
 data/                        judgment_chunks.jsonl (535,398 chunks, ตัดตามโครงสร้างคำพิพากษา), docid_index.json — ไม่อยู่ใน git
 embeddings/judgment_chunks_bge-m3-nitibench/   chunk-level embeddings (~5.4GB; ก้อนใหญ่สุดในโฟลเดอร์นี้)
 embeddings/doc_sparse_bge-m3-nitibench/doc_sparse.npz   sparse head ระดับเอกสาร 58MB — ฝั่ง lexical ของ hybrid (แทน BM25)
@@ -167,16 +173,20 @@ Dashboard สำหรับรันเทียบ 4 โหมด RAG (Non-RAG
 DESIGN.md            design tokens/theme ของหน้าเว็บ
 design/ui_mockup.html mockup UI (ก่อนโค้ดจริง)
 screenshot.png       screenshot หน้าจอ
-index.html            โครง HTML ล้วน (290 บรรทัด) — หน้าล็อกอิน + 2 โหมด: เทียบ RAG (#compare) / แชท (#chat)
+index.html            โครง HTML ล้วน — หน้าล็อกอิน + 3 โหมด: เทียบ RAG (#compare) / แชท (#chat) / สำนวนคดี (cases)
 static/js/            JS เป็น ES modules (2026-10-26, เดิมเป็นก้อนเดียวใน index.html): index.html โหลด main.js ตัวเดียว →
                         util, api, notices, prompt, cards, case-viewer, status, filters, exporter, history, settings,
-                        auth, mode, compare, chat.js (หน้าแชท) — i18n.js (window.I18N) ยังเป็น classic script โหลดก่อน
+                        auth, mode, compare, chat.js (หน้าแชท), cases.js (สำนวน: อัปโหลด/ค้น), case-analysis.js (เทียบฎีกา)
+                        — i18n.js (window.I18N) ยังเป็น classic script โหลดก่อน
+cases.py              สำนวนคดี: ตรวจชนิดไฟล์จากเนื้อไฟล์, อ่าน PDF/DOCX/TXT, ภาพสแกน → OCR, chunk + embed เป็นงานเบื้องหลัง,
+                        **ลบไฟล์ต้นฉบับทันทีหลังอ่าน** เก็บแค่ข้อความ/chunk/vector
 static/app.css        CSS ที่ build แล้ว (commit ไว้; เซิร์ฟเวอร์ไม่ต้องมี Node) + static/vendor/ (marked, DOMPurify)
 frontend/             ซอร์สของ build: tailwind.config.js, src/app.css (สี --c-*/ธีมมืด/markdown), package.json
                         (Tailwind 3.4.17 + plugins เวอร์ชันเดียวกับ CDN เดิม) — แก้ class/CSS แล้วรัน `npm run build` ในโฟลเดอร์นี้
 chat.py               logic แชท: LLM router ตัดสินใจว่าต้องค้นไหม + เขียนคำค้นใหม่จากบทสนทนา,
                         โมดูลเปิด/ปิดได้ (router / decompose / hybrid / rerank; preset Naive/Advanced/Modular)
-db.py                 SQLite (data/app.db): users (PBKDF2), sessions (cookie HttpOnly), compare_runs, chats, chat_messages
+db.py                 SQLite (data/app.db): users (PBKDF2), sessions (cookie HttpOnly), compare_runs, chats, chat_messages,
+                        cases, case_documents, case_chunks, case_analyses (ผลเทียบฎีกาล่าสุดต่อสำนวน)
 data/app.db           **ข้อมูลผู้ใช้จริง (บัญชี + ประวัติ + แชท) — ห้ามลบ**; สร้างเองตอนรันครั้งแรก
 server.py             FastAPI app (รันด้วย uvicorn ใน `main()`; เดิมเป็น stdlib http.server จนถึง v1.0.1): เสิร์ฟ index.html + proxy ไปยัง LLM
                         - route เป็น `def` ธรรมดา → FastAPI รันบน thread pool; NDJSON stream = generator ที่ `_ndjson_lines` ปิดเสมอ
@@ -193,6 +203,10 @@ server.py             FastAPI app (รันด้วย uvicorn ใน `main()`
                         - การ์ด RAG ทั้ง 3 รับ `filters: {top_k 1-10, year_from, year_to}` (ปี พ.ศ.)
                           กรองปีตั้งแต่ตอนค้น ผ่าน `year_range` ของ rag_pipeline (retrieval/year_filter.py)
                         - /api/case/<docid>       = คดีเต็มจาก judgments_json/ (หน้าต่างดูคดี)
+                        - /api/cases (+ /<id>, /<id>/documents, /<id>/search) = สำนวนของผู้ใช้ (อัปโหลด multipart, ค้นในสำนวน)
+                        - POST /api/cases/<id>/analyze = เทียบสำนวนกับฎีกา (NDJSON: stage(summarize n/total) → summary →
+                          stage(search) → retrieval → stage(compare) → token… → done/error) — บันทึกเมื่อได้สรุปแล้ว แม้กด STOP;
+                          ล้มก่อนได้สรุป = ผลเดิมไม่หาย; 409 ถ้ายังอ่านเอกสารไม่เสร็จ
                         - ส่ง `"stream": true` แล้วได้ NDJSON (meta → token… → done)
 tests/test_server.py  unit tests (mock Ollama, ไม่ต้องมี GPU/embeddings) — ครอบคลุม JSON-parsing
                         retry, query decomposition, dedup, streaming, filters, error→HTTP-status mapping
@@ -219,7 +233,7 @@ POST /api/warmup + หน้าเว็บส่ง warmup ทุก 5 นา�
 รัน local ใช้ Ollama เป็น default หรือตั้ง `RAG_LLM_BACKEND=runpod` ใน `.env`
 
 **ก่อน deploy ใช้จริง**: รัน `python -m unittest discover -s tests -v` จากในโฟลเดอร์นี้ก่อนเสมอ
-(131 tests, ~3 วินาที, HTTP tests ใช้ FastAPI TestClient + session cookie จริงบน db ชั่วคราว, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
+(162 tests, ~6 วินาที, HTTP tests ใช้ FastAPI TestClient + session cookie จริงบน db ชั่วคราว, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
 stripping, sub-query truncation, case_number dedup, error→HTTP-status mapping) แล้วต่อด้วย manual
 smoke test กับ Ollama จริง: ยิงทั้ง 4 การ์ดด้วยคำถามจริง, เช็ค Thai encoding บน browser, ลองยิง
 Advanced/Modular RAG พร้อมกันหลาย request ดู GPU/CPU contention, และตรวจว่า error message
