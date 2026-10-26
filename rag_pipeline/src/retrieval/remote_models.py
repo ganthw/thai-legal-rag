@@ -91,13 +91,19 @@ class RunPodClient:
         """Output pieces of a running job as the worker yields them (polls
         GET /stream/<id>), until the job ends or `timeout` runs out."""
         deadline = time.monotonic() + self.timeout
+        streamed = False
         while True:
             result = self._request(f"{self.base}/stream/{job_id}")
             items = result.get("stream") or []
             for item in items:
+                streamed = True
                 yield from self._pieces(item.get("output"))
             status = result.get("status")
             if status == "COMPLETED":
+                if not streamed:  # the handler returned instead of yielding (bad input): its answer is the job output
+                    output = self._request(f"{self.base}/status/{job_id}").get("output")
+                    if output:
+                        yield from self._pieces(output)
                 return
             if status in TERMINAL_STATUSES:
                 raise RemoteModelError(f"model endpoint job {status}: {result.get('error', '')}")

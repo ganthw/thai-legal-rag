@@ -199,6 +199,14 @@ class StreamingWorkerOutputTests(unittest.TestCase):
         with self.assertRaisesRegex(RemoteModelError, "OOM"):
             list(c.stream("j1"))
 
+    def test_stream_of_a_job_that_returned_an_error_raises_it(self):
+        # bad input: the handler returns its error instead of yielding, so /stream has nothing
+        c = client_with([{"status": "COMPLETED", "stream": []},
+                         {"status": "COMPLETED", "output": [{"error": "max_tokens must be an integer in 1..2048"}]}])
+        with self.assertRaisesRegex(RemoteModelError, "max_tokens"):
+            list(c.stream("j1"))
+        self.assertEqual(c._request.call_args.args, ("https://api.runpod.ai/v2/abc/status/j1",))
+
 
 class RemoteLLMTests(unittest.TestCase):
     def test_generate_joins_pieces_and_maps_stats(self):
