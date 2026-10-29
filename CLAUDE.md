@@ -155,6 +155,12 @@ sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64�
   + Hetzner Backups (snapshot ทั้งเครื่อง) — **ลบเครื่องแล้ว backup ของ Hetzner หายด้วย** → ดึงสำเนามาเครื่อง local ก่อน:
   `scp -i ~/.ssh/id_ed25519_hetzner "rag@<server-ip>:app/rag_webapp/data/backups/app-*.db.gz" ~/Desktop/thai-legal-rag-db-backups/`
   กู้คืน: `sudo systemctl stop rag-webapp` → `gunzip -c <ไฟล์> > data/app.db` → `sudo systemctl start rag-webapp`
+- **RunPod watchdog** (2026-10-29, หลัง worker ค้าง INITIALIZING "model pending download" 2 วันเมื่อ 26–28 ต.ค.): `rag_webapp/runpod_watchdog.py`
+  รันทุก 5 นาทีด้วย systemd `rag-runpod-watchdog.timer` (อ่าน `~/app/.env` ผ่าน `EnvironmentFile`) — มีงานในคิวแต่ไม่มี worker running ≥15 นาที
+  (cold start ปกติ ≤~7 นาที) → max workers 0 → รอ worker เก่าหาย (≤2 นาที) → คืนค่าเดิม; ≤2 ครั้ง/ชม./endpoint แล้วแจ้งอย่างเดียว;
+  max workers = 0 (RunPod ปิดเองเมื่อไม่มีงาน 7 วัน) → แจ้ง ไม่แตะ — แจ้งผ่าน ntfy (`RAG_WATCHDOG_NTFY` ใน `.env` เซิร์ฟเวอร์, topic
+  `<ntfy-topic>`) + `journalctl -u rag-runpod-watchdog`; state ใน `data/watchdog_state.json`; เฝ้า `RAG_MODEL_ENDPOINT` + `RAG_OCR_ENDPOINT`
+  — ใช้ `RUNPOD_API_KEY` ตัวเดิม (Restricted แต่แถว graphql = Read/Write ซึ่งจำเป็นต่อการแก้ max workers — **อย่าลดเป็น None**)
 - **tests ไม่อ่าน `.env`** (ตั้ง `RAG_ENV_FILE=os.devnull`) — เคยอ่านแล้วไปปลุก RunPod จริงตอนรัน test
 - smoke test ผ่าน HTTPS (2026-10-21): การ์ด 4 ใบ 200 พร้อมกัน ~28 วิ (worker อุ่น), stream token แรก 1.3 วิ, ดูคดีเต็ม, แชท route→retrieval→token→done
 
@@ -233,7 +239,7 @@ POST /api/warmup + หน้าเว็บส่ง warmup ทุก 5 นา�
 รัน local ใช้ Ollama เป็น default หรือตั้ง `RAG_LLM_BACKEND=runpod` ใน `.env`
 
 **ก่อน deploy ใช้จริง**: รัน `python -m unittest discover -s tests -v` จากในโฟลเดอร์นี้ก่อนเสมอ
-(162 tests, ~6 วินาที, HTTP tests ใช้ FastAPI TestClient + session cookie จริงบน db ชั่วคราว, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
+(177 tests, ~6 วินาที, HTTP tests ใช้ FastAPI TestClient + session cookie จริงบน db ชั่วคราว, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
 stripping, sub-query truncation, case_number dedup, error→HTTP-status mapping) แล้วต่อด้วย manual
 smoke test กับ Ollama จริง: ยิงทั้ง 4 การ์ดด้วยคำถามจริง, เช็ค Thai encoding บน browser, ลองยิง
 Advanced/Modular RAG พร้อมกันหลาย request ดู GPU/CPU contention, และตรวจว่า error message
