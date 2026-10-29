@@ -128,12 +128,17 @@ class CheckTest(unittest.TestCase):
         self.check(api, wd.STUCK_AFTER, dry_run=True)
         self.assertEqual((api.sets, self.alerts), ([], []))
 
-    def test_endpoint_switched_off_is_left_alone(self):
+    def test_endpoint_switched_off_alerts_once_and_is_left_alone(self):
         api = FakeRunPod([STUCK], workers_max=0)
         self.check(api, 0)
         self.check(api, wd.STUCK_AFTER)
         self.assertEqual(api.sets, [])
-        self.assertIn("ไม่สำเร็จ", self.alerts[-1])
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn("max workers เป็น 0", self.alerts[0])
+        api.max, api.healths = 1, [OK]
+        self.check(api, wd.STUCK_AFTER + 300)
+        self.assertIn("มากกว่า 0 แล้ว", self.alerts[-1])
+        self.assertEqual(self.state, {})
 
     def test_no_permission_alerts_and_counts_the_attempt(self):
         api = FakeRunPod([STUCK], fail_set={0})

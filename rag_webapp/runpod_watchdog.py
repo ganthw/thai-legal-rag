@@ -107,6 +107,20 @@ def check_endpoint(api, eid, s, now, notify, dry_run=False, sleep=time.sleep, cl
     if s.pop("unreachable_alerted", False):
         notify(f"[{eid}] เรียก RunPod health ได้แล้ว")
 
+    # RunPod sets max workers to 0 by itself after 7 days without requests; the
+    # site then can't reach the model at all, and a restart would not help.
+    try:
+        switched_off = api.workers_max(eid) == 0
+    except (requests.RequestException, ValueError, KeyError):
+        switched_off = False
+    if switched_off:
+        if not s.get("off_alerted"):
+            notify(f"[{eid}] max workers เป็น 0 — endpoint ปิดอยู่ (RunPod ปิดเองเมื่อไม่มีงาน 7 วัน) ตั้งกลับใน console")
+            s["off_alerted"] = True
+        return
+    if s.pop("off_alerted", False):
+        notify(f"[{eid}] max workers กลับมามากกว่า 0 แล้ว")
+
     if not is_stuck(health):
         if s.get("restarted"):
             notify(f"[{eid}] กลับมาทำงานแล้ว หลังรีสตาร์ต worker (คิวว่าง/มี worker รันอยู่)")
