@@ -13,6 +13,12 @@
 - หน้าเว็บ: CSS build ด้วย Tailwind (เลิกโหลด Tailwind CDN ตอนเปิดหน้า), marked/DOMPurify เสิร์ฟจากเว็บเราเอง,
   JS แยกเป็น ES modules ใน `static/js/` — หน้าตาและการทำงานเหมือนเดิมทุกพิกเซล (ตรวจด้วย `tests/e2e_ui.py`)
 
+## 1.0.2 — 2026-10-29
+
+- **RunPod watchdog** บนเซิร์ฟเวอร์ (`rag_webapp/runpod_watchdog.py` + systemd timer ทุก 5 นาที): worker ค้างจนงานรอคิวเกิน 15 นาที
+  → รีสตาร์ต worker ให้เอง (max workers 0 → ค่าเดิม, ≤2 ครั้ง/ชม.) และแจ้งเตือนเข้ามือถือผ่าน ntfy; แจ้งด้วยเมื่อ endpoint ถูกปิด (max workers 0)
+  — มาจากเหตุ worker ค้าง 2 วัน (26–28 ต.ค.) ที่ทำให้แชท timeout
+
 ## 1.0.1 — 2026-10-26
 
 - backup `app.db` บนเซิร์ฟเวอร์ทุกวัน 03:30 (`rag_webapp/backup_db.py` + systemd timer, เก็บ 14 ชุด)
