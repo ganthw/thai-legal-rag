@@ -3,7 +3,7 @@
 เวอร์ชันของเว็บ Thai Legal RAG (ตาม semver: MAJOR.MINOR.PATCH)
 แต่ละเวอร์ชันที่ปล่อยใช้มี commit "Release version X.Y.Z" + git tag `vX.Y.Z`
 
-## 1.1.0 — ยังไม่ปล่อย (branch `feat/fastapi`)
+## 1.1.0 — 2026-10-29
 
 - backend เปลี่ยนจาก stdlib `http.server` เป็น **FastAPI + uvicorn** — API, หน้าเว็บ และพฤติกรรมเหมือนเดิมทุกอย่าง
   (ชั้น HTTP เขียนใหม่ใน `server.py`; logic RAG/แชท/DB ใช้ของเดิม) — เตรียมโครงสำหรับอัปโหลดไฟล์และงานเบื้องหลังใน 2.0.0
