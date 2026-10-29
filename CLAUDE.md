@@ -240,10 +240,11 @@ POST /api/warmup + หน้าเว็บส่ง warmup ทุก 5 นา�
 
 **ก่อน deploy ใช้จริง**: รัน `python -m unittest discover -s tests -v` จากในโฟลเดอร์นี้ก่อนเสมอ
 (177 tests, ~6 วินาที, HTTP tests ใช้ FastAPI TestClient + session cookie จริงบน db ชั่วคราว, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
-stripping, sub-query truncation, case_number dedup, error→HTTP-status mapping) แล้วต่อด้วย manual
-smoke test กับ Ollama จริง: ยิงทั้ง 4 การ์ดด้วยคำถามจริง, เช็ค Thai encoding บน browser, ลองยิง
-Advanced/Modular RAG พร้อมกันหลาย request ดู GPU/CPU contention, และตรวจว่า error message
-เวลา `ollama serve` ไม่รันอยู่แสดงผลชัดเจนบน UI ไม่ใช่ค้าง/เด้ง
+stripping, sub-query truncation, case_number dedup, error→HTTP-status mapping) แล้วต่อด้วย smoke test
+กับ LLM จริงบน **RunPod** (`.env` ในเครื่องตั้ง `RAG_LLM_BACKEND=runpod` อยู่แล้ว — ไม่ต้องใช้ Ollama): หลัง deploy ยิงผ่าน HTTPS
+ด้วยบัญชีสำรอง **user0009** (ไม่ได้แจกใคร): หน้าแรก/static, /docs = 404, login ผิด/ถูก, การ์ด 4 ใบพร้อมกัน, stream, แชท (เช็คว่าบันทึกลง
+`chat_messages`), ดูคดี, logout — ตอน worker เย็นการ์ดแรกรอ ~3.5 นาที (2026-10-29 deploy v1.1.0: ผ่านทั้งหมด, stream token แรก 3.2 วิ, RAM anon 6.4GB)
+ย้อนกลับ: `git archive --format=tar v<เวอร์ชันเดิม> | ssh ... 'tar -xf - -C ~/app'` แล้ว restart (deploy จาก tag ด้วยวิธีเดียวกัน)
 
 ## `.claude/` — โฟลเดอร์ config ของ Claude Code (โฟลเดอร์ระบบ)
 
