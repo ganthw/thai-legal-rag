@@ -1,0 +1,13 @@
+# Left out of `git archive`, i.e. of what deploy/deploy.sh puts on the server:
+# the server only runs the app, it doesn't test, build CSS or build the RunPod image.
+CLAUDE.md                export-ignore
+deploy/                  export-ignore
+rag_webapp/tests/        export-ignore
+rag_webapp/frontend/     export-ignore
+rag_webapp/design/       export-ignore
+rag_webapp/screenshot.png export-ignore
+rag_pipeline/tests/      export-ignore
+rag_pipeline/worker/     export-ignore
+
+# deploy.sh runs in Git Bash on Windows and bash on Linux: keep LF endings
+*.sh text eol=lf

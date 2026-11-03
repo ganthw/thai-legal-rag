@@ -472,6 +472,22 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(obj["llm"]["models"], ["typhoon:4b"])
         self.assertEqual(obj["llm"]["num_ctx"], server.NUM_CTX)
 
+    @patch("server.ollama_request", return_value={"models": [{"name": "typhoon:4b"}]})
+    def test_reports_release_version(self, _req, _files):
+        with patch("server.APP_VERSION", "v9.9.9"):
+            status, obj = self.get_health()
+        self.assertEqual(status, 200)
+        self.assertEqual(obj["version"], "v9.9.9")
+
+    def test_read_version(self, _files):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "VERSION"
+            self.assertEqual(server.read_version(path), "dev")  # no file = a git checkout
+            path.write_text("v2.0.1 abc1234\n", encoding="utf-8")
+            self.assertEqual(server.read_version(path), "v2.0.1")
+            path.write_text("", encoding="utf-8")
+            self.assertEqual(server.read_version(path), "dev")
+
     @patch("server.ollama_request", side_effect=ConnectionRefusedError("down"))
     def test_ollama_down_returns_503(self, _req, _files):
         status, obj = self.get_health()

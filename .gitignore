@@ -2,7 +2,9 @@
 # everything else at the top level (judgments_json/, .env, .claude/) stays out.
 /*
 !/.gitignore
+!/.gitattributes
 !/.env.example
+!/deploy/
 !/CLAUDE.md
 !/CHANGELOG.md
 !/embedding_index/

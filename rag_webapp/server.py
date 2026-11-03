@@ -91,6 +91,20 @@ from starlette.staticfiles import StaticFiles
 ROOT = Path(__file__).resolve().parent
 
 
+def read_version(path=ROOT.parent / "VERSION"):
+    """The release this code is, from the VERSION file deploy/deploy.sh writes
+    at the repo root of each release (first word, e.g. "v2.0.1"); "dev" when
+    there is none (a git checkout)."""
+    try:
+        words = Path(path).read_text(encoding="utf-8").split()
+    except OSError:
+        return "dev"
+    return words[0] if words else "dev"
+
+
+APP_VERSION = read_version()
+
+
 def load_env_file(path, environ=os.environ):
     """KEY=value lines from `path` into `environ`; variables already set in the
     real environment win. Blank lines and # comments are skipped, and values
@@ -832,6 +846,7 @@ def health_report():
             report["llm"] = {"ok": False, "host": OLLAMA_HOST, "error": str(e)}
 
     ok = all(part["ok"] for part in report.values())
+    report["version"] = APP_VERSION  # not a check, so it stays out of `ok`
     return ok, report
 
 
