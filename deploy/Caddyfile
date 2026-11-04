@@ -1,0 +1,17 @@
+<server-ip-dashed>.sslip.io {
+	encode gzip
+	reverse_proxy 127.0.0.1:8000 {
+		# NDJSON streaming: pass every token straight through
+		flush_interval -1
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+	}
+}
+
+# bare IP -> the HTTPS name
+http://<server-ip> {
+	redir https://<server-ip-dashed>.sslip.io{uri}
+}

@@ -6,6 +6,7 @@
 #   deploy/deploy.sh v2.0.1                  test the tag, upload it, switch to it
 #   deploy/deploy.sh rollback                switch back to the previous release
 #   deploy/deploy.sh status                  what runs now, what is kept, health
+#   deploy/deploy.sh config-diff             deploy/systemd/* + deploy/Caddyfile vs the server's
 #   options for a deploy:
 #     --requirements FILE   pins to install when the tag has no rag_webapp/requirements-server.txt
 #     --no-switch           only build ~/releases/<tag> (used for the one-time migration)
@@ -37,7 +38,7 @@ die() { echo "deploy: $*" >&2; exit 1; }
 ssh_() { ssh -i "$KEY" -o BatchMode=yes "$HOST" "$@"; }
 remote() { ssh_ bash .rag-deploy.sh "$@"; }
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 # ---------------------------------------------------------------- server half
 # Copied to ~/.rag-deploy.sh on every run, so the server always has the
@@ -244,7 +245,20 @@ deploy() {
   set_live "$tag"
 }
 
+config_diff() {  # read-only: the repo copies of the server config vs what is installed
+  local f rc=0
+  for f in deploy/systemd/* deploy/Caddyfile; do
+    local there=/etc/systemd/system/$(basename "$f")
+    [ "$f" != deploy/Caddyfile ] || there=/etc/caddy/Caddyfile
+    if ! diff -u --label "repo $f" --label "server $there" \
+        <(tr -d '\r' < "$f") <(ssh_ sudo -n cat "$there" 2>&1); then rc=1; fi
+  done
+  [ $rc = 0 ] && echo "server config = deploy/ (systemd units + Caddyfile)"
+  return $rc
+}
+
 case ${1:-} in
+  config-diff) config_diff ;;
   rollback) upload_remote_script; remote rollback; set_live "$(remote current)" ;;
   status) upload_remote_script; remote status ;;
   v*) deploy "$@" ;;

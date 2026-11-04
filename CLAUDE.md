@@ -150,6 +150,8 @@ sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64�
   → restart → รอ `/api/health` (db + index ok + version ตรง) ไม่ขึ้นใน ~2 นาที = ถอยกลับเองอัตโนมัติ → ลบ release เก่า → ขยับ branch `live`
   — `deploy/deploy.sh rollback` = กลับไป release ก่อนหน้า (~10 วิ), `deploy/deploy.sh status` = ดูว่ารันอะไร + health,
   `deploy/smoke.py` = smoke test เว็บจริงหลัง deploy (ดูหัวข้อ rag_webapp "ก่อน deploy ใช้จริง");
+  `deploy/` ยังมี: `server-setup.md` (ตั้งเครื่องใหม่ตั้งแต่ศูนย์), `runpod.md` (ค่าทุกช่องของ 2 endpoint + เวอร์ชันแอป↔worker image),
+  `systemd/` + `Caddyfile` (สำเนาตรงกับบนเซิร์ฟเวอร์ — `deploy.sh config-diff` เทียบให้; แก้ฝั่งไหนให้ก๊อปอีกฝั่งด้วย), `env.production.example`;
   restart โหลด index ~10 วิ, RAM ~6.5GB; ข้อมูลใหญ่ใน `~/shared` อัปครั้งเดียวด้วย tar ผ่าน ssh (judgments_json ไม่รวม judgments.jsonl)
 - **service** `rag-webapp` (systemd, `MemoryMax=13G`) ฟัง 127.0.0.1:8000; **Caddy** (`/etc/caddy/Caddyfile`) ทำ HTTPS ให้ sslip.io อัตโนมัติ,
   `flush_interval -1` สำหรับ streaming, http://IP redirect ไป https

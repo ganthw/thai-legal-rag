@@ -1,0 +1,9 @@
+[Unit]
+Description=Back up the rag_webapp database (rag_webapp/backup_db.py)
+
+[Service]
+Type=oneshot
+User=rag
+UMask=0077
+WorkingDirectory=/home/rag/app/rag_webapp
+ExecStart=/home/rag/app/.venv/bin/python backup_db.py --keep 14

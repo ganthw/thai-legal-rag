@@ -1,0 +1,17 @@
+[Unit]
+Description=Thai Legal RAG webapp (rag_webapp/server.py)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=rag
+WorkingDirectory=/home/rag/app/rag_webapp
+ExecStart=/home/rag/app/.venv/bin/python server.py
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+# leave ~3GB for the OS + Caddy; the index needs ~8GB
+MemoryMax=13G
+
+[Install]
+WantedBy=multi-user.target

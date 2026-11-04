@@ -1,0 +1,11 @@
+[Unit]
+Description=Restart stuck RunPod workers (rag_webapp/runpod_watchdog.py)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=rag
+UMask=0077
+WorkingDirectory=/home/rag/app/rag_webapp
+EnvironmentFile=/home/rag/app/.env
+ExecStart=/home/rag/app/.venv/bin/python runpod_watchdog.py

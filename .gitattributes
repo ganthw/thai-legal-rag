@@ -11,3 +11,5 @@ rag_pipeline/worker/     export-ignore
 
 # deploy.sh runs in Git Bash on Windows and bash on Linux: keep LF endings
 *.sh text eol=lf
+deploy/systemd/* text eol=lf
+deploy/Caddyfile text eol=lf
