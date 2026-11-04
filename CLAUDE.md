@@ -148,7 +148,8 @@ sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64�
 - **deploy** (จากเครื่อง local, Git Bash): `deploy/deploy.sh vX.Y.Z` = รัน tests ของ tag ใน worktree สะอาด → อัป `git archive` ไป `~/releases/<tag>`
   (ไม่เขียนทับ release ที่เสร็จแล้ว — แก้แล้วให้ออก tag ใหม่) → link shared → สร้าง .venv → backup app.db (`data/backups/pre-deploy/`) → สลับ `~/app`
   → restart → รอ `/api/health` (db + index ok + version ตรง) ไม่ขึ้นใน ~2 นาที = ถอยกลับเองอัตโนมัติ → ลบ release เก่า → ขยับ branch `live`
-  — `deploy/deploy.sh rollback` = กลับไป release ก่อนหน้า (~10 วิ), `deploy/deploy.sh status` = ดูว่ารันอะไร + health;
+  — `deploy/deploy.sh rollback` = กลับไป release ก่อนหน้า (~10 วิ), `deploy/deploy.sh status` = ดูว่ารันอะไร + health,
+  `deploy/smoke.py` = smoke test เว็บจริงหลัง deploy (ดูหัวข้อ rag_webapp "ก่อน deploy ใช้จริง");
   restart โหลด index ~10 วิ, RAM ~6.5GB; ข้อมูลใหญ่ใน `~/shared` อัปครั้งเดียวด้วย tar ผ่าน ssh (judgments_json ไม่รวม judgments.jsonl)
 - **service** `rag-webapp` (systemd, `MemoryMax=13G`) ฟัง 127.0.0.1:8000; **Caddy** (`/etc/caddy/Caddyfile`) ทำ HTTPS ให้ sslip.io อัตโนมัติ,
   `flush_interval -1` สำหรับ streaming, http://IP redirect ไป https
@@ -248,8 +249,9 @@ POST /api/warmup + หน้าเว็บส่ง warmup ทุก 5 นา�
 **ก่อน deploy ใช้จริง**: รัน `python -m unittest discover -s tests -v` จากในโฟลเดอร์นี้ก่อนเสมอ
 (179 tests, ~7 วินาที, HTTP tests ใช้ FastAPI TestClient + session cookie จริงบน db ชั่วคราว, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
 stripping, sub-query truncation, case_number dedup, error→HTTP-status mapping) แล้วต่อด้วย smoke test
-กับ LLM จริงบน **RunPod** (`.env` ในเครื่องตั้ง `RAG_LLM_BACKEND=runpod` อยู่แล้ว — ไม่ต้องใช้ Ollama): หลัง deploy ยิงผ่าน HTTPS
-ด้วยบัญชีสำรอง **user0009** (ไม่ได้แจกใคร): หน้าแรก/static, /docs = 404, login ผิด/ถูก, การ์ด 4 ใบพร้อมกัน, stream, แชท (เช็คว่าบันทึกลง
+กับ LLM จริงบน **RunPod** (`.env` ในเครื่องตั้ง `RAG_LLM_BACKEND=runpod` อยู่แล้ว — ไม่ต้องใช้ Ollama): หลัง deploy รัน
+`python deploy/smoke.py --cases` (+ `--ocr` เมื่อแตะส่วน OCR; สร้าง PDF สแกนทดสอบเอง, รหัสอ่านจากโพยบน Desktop, ลบแชท/สำนวนที่สร้างทิ้งเอง)
+ยิงผ่าน HTTPS ด้วยบัญชีสำรอง **user0009** (ไม่ได้แจกใคร): หน้าแรก/static, /docs = 404, login ผิด/ถูก, การ์ด 4 ใบพร้อมกัน, stream, แชท (เช็คว่าบันทึกลง
 `chat_messages`), ดูคดี, logout + โหมดสำนวน (อัป TXT → ค้นในสำนวน → เทียบฎีกา, PDF สแกน → OCR) — ตอน worker เย็นการ์ดแรกรอ ~3.5 นาที
 (2026-11-04 deploy v2.0.1 ด้วย deploy.sh 52 วิ: ผ่านทั้งหมด, การ์ด 4 ใบ ~30 วิ, stream token แรก 2.2 วิ, เทียบฎีกา 80 วิ, PDF สแกน 2 หน้า OCR ครบ
 414 วิตอน OCR worker เย็น, rollback ไป-กลับรอบละ ~12 วิ, RAM anon 6.3GB)
