@@ -138,7 +138,7 @@ sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64�
 
 - **เครื่อง** `thai-legal-rag` = **CAX31** (Arm64, 8 vCPU/16GB/160GB, €20.99/เดือน + IPv4 + Backups), Nuremberg, Ubuntu 24.04, IP `<server-ip>`
   (CX43 x86 หมดทุก location ตอนสร้าง) — firewall `rag-fw` เปิดแค่ 22/80/443; SSH: `ssh -i ~/.ssh/id_ed25519_hetzner rag@<server-ip>`
-  (key นี้มีอยู่แล้ว อย่าสร้างใหม่); ล็อกอินด้วยรหัสผ่าน + root ปิด, fail2ban, swap 4GB
+  (key นี้มีอยู่แล้ว อย่าสร้างใหม่); ssh ด้วย key เท่านั้น (PasswordAuthentication no) แต่ root ยังเข้าด้วย key ได้ (PermitRootLogin without-password), fail2ban, swap 4GB
 - **โครงบนเครื่อง (release folders, ตั้งแต่ v2.0.1)**: `~/releases/vX.Y.Z/` = โค้ดของ tag นั้น (`git archive`; `.gitattributes` export-ignore
   tests/frontend/design/worker/CLAUDE.md) + `.venv` ของตัวเอง (จาก `rag_webapp/requirements-server.txt` ที่ pin ไว้ — ไม่มี torch เพราะ
   encoder/reranker/LLM อยู่บน RunPod) + `VERSION` (แสดงใน `/api/health` เป็น `version`) — `~/shared/` = ข้อมูลที่ทุก release ใช้ร่วม
