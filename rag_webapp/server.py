@@ -635,8 +635,8 @@ naive_rag = NaiveRag()
 class AdvancedRag:
     """Advanced RAG modules: chunking + hybrid (sparse + dense chunk
     fusion via RRF) + cross-encoder reranking through pipeline.retrieve(),
-    with top_k=10 instead of the default 5. A rerank pass itself runs ~30-50s on CPU since
-    bge-reranker-v2-m3 scores every pooled candidate per query."""
+    with top_k=10 instead of the default 5. bge-reranker-v2-m3 scores every pooled
+    candidate per query: ~1 s on the RunPod GPU, ~30-50 s when run locally on CPU."""
 
     def __init__(self):
         self._cfg = None
@@ -812,8 +812,9 @@ def health_report():
     report = {}
 
     try:
-        get_store().ping()
-        report["db"] = {"ok": True}
+        store = get_store()
+        store.ping()
+        report["db"] = {"ok": True, "schema": store.schema_version}
     except Exception as e:  # noqa: BLE001 -- reported, not raised
         report["db"] = {"ok": False, "error": str(e)}
 

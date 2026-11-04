@@ -9,6 +9,19 @@ users and token usage.
 One file (data/app.db), stdlib only. Every call opens its own short-lived
 connection, which keeps it safe under ThreadingHTTPServer without sharing a
 connection across threads. Passwords are stored as salted PBKDF2-SHA256.
+
+Schema changes are ADDITIVE ONLY: new tables, new indexes, new columns that
+are nullable or have a DEFAULT. Never drop, rename or retype a column, and
+never change what an existing column means. All releases share one app.db
+(~/shared on the server), so the release before -- what `deploy.sh rollback`
+goes back to -- must still work on a database the newer one has touched.
+The version lives in `PRAGMA user_version` (SCHEMA_VERSION here):
+- a new table or index: add it to SCHEMA (CREATE ... IF NOT EXISTS) -- that is
+  all, old databases get it on the next start;
+- a new column: add it to SCHEMA's CREATE TABLE *and* as an ALTER TABLE ...
+  ADD COLUMN in MIGRATIONS under the next number, and bump SCHEMA_VERSION.
+A fresh database is made from SCHEMA directly at SCHEMA_VERSION; an older one
+runs the missing MIGRATIONS in order, each in its own transaction.
 """
 import hashlib
 import hmac
@@ -128,6 +141,14 @@ CREATE TABLE IF NOT EXISTS case_analyses (
 );
 """
 
+# 1 = the schema of v2.0.x (databases from before user_version existed read 0
+# and become 1 without changes: SCHEMA's IF NOT EXISTS already fills them in).
+SCHEMA_VERSION = 1
+# version -> SQL that takes a database from version-1 to version. Additive only.
+MIGRATIONS = {
+    # 2: "ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;",
+}
+
 DOC_COLUMNS = ("id, filename, kind, size_bytes, status, progress, detail, pages, ocr_pages, chars, error, "
                "created_at, updated_at")
 
@@ -162,7 +183,7 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA)
+            self.schema_version = _upgrade(conn)
 
     def _connect(self):
         conn = sqlite3.connect(self.path, timeout=10)
@@ -480,6 +501,28 @@ class Store:
                 "completion_tokens": total[3],
                 "by_source": {r[0]: {"calls": r[1], "prompt_tokens": r[2], "completion_tokens": r[3]}
                               for r in rows}}
+
+
+def _upgrade(conn):
+    """Bring the database to SCHEMA_VERSION (see the module docstring) and
+    return the version it is at afterwards."""
+    have = conn.execute("PRAGMA user_version").fetchone()[0]
+    fresh = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'").fetchone() is None
+    if fresh:
+        conn.executescript(f"BEGIN; {SCHEMA}\nPRAGMA user_version = {SCHEMA_VERSION}; COMMIT;")
+        return SCHEMA_VERSION
+    if have > SCHEMA_VERSION:
+        # A newer release has added to it and this one was rolled back to.
+        # Additive changes leave everything this code uses in place, so carry
+        # on -- and leave the version alone for when the newer one returns.
+        print(f"[db] database schema v{have} is newer than this release's v{SCHEMA_VERSION}; "
+              "using it as is (schema changes are additive)", flush=True)
+        conn.executescript(SCHEMA)
+        return have
+    for version in range(have + 1, SCHEMA_VERSION + 1):
+        conn.executescript(f"BEGIN; {MIGRATIONS.get(version, '')}\nPRAGMA user_version = {version}; COMMIT;")
+    conn.executescript(SCHEMA)  # tables/indexes added since, without a version bump
+    return SCHEMA_VERSION
 
 
 class _Closing:
