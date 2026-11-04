@@ -250,7 +250,9 @@ POST /api/warmup + หน้าเว็บส่ง warmup ทุก 5 นา�
 stripping, sub-query truncation, case_number dedup, error→HTTP-status mapping) แล้วต่อด้วย smoke test
 กับ LLM จริงบน **RunPod** (`.env` ในเครื่องตั้ง `RAG_LLM_BACKEND=runpod` อยู่แล้ว — ไม่ต้องใช้ Ollama): หลัง deploy ยิงผ่าน HTTPS
 ด้วยบัญชีสำรอง **user0009** (ไม่ได้แจกใคร): หน้าแรก/static, /docs = 404, login ผิด/ถูก, การ์ด 4 ใบพร้อมกัน, stream, แชท (เช็คว่าบันทึกลง
-`chat_messages`), ดูคดี, logout — ตอน worker เย็นการ์ดแรกรอ ~3.5 นาที (2026-10-29 deploy v1.1.0: ผ่านทั้งหมด, stream token แรก 3.2 วิ, RAM anon 6.4GB)
+`chat_messages`), ดูคดี, logout + โหมดสำนวน (อัป TXT → ค้นในสำนวน → เทียบฎีกา, PDF สแกน → OCR) — ตอน worker เย็นการ์ดแรกรอ ~3.5 นาที
+(2026-11-04 deploy v2.0.1 ด้วย deploy.sh 52 วิ: ผ่านทั้งหมด, การ์ด 4 ใบ ~30 วิ, stream token แรก 2.2 วิ, เทียบฎีกา 80 วิ, PDF สแกน 2 หน้า OCR ครบ
+414 วิตอน OCR worker เย็น, rollback ไป-กลับรอบละ ~12 วิ, RAM anon 6.3GB)
 deploy/ย้อนกลับ: `deploy/deploy.sh vX.Y.Z` / `deploy/deploy.sh rollback` (ดูหัวข้อ "Hetzner deploy")
 
 ## `.claude/` — โฟลเดอร์ config ของ Claude Code (โฟลเดอร์ระบบ)
