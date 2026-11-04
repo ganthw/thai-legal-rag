@@ -3,6 +3,15 @@
 เวอร์ชันของเว็บ Thai Legal RAG (ตาม semver: MAJOR.MINOR.PATCH)
 แต่ละเวอร์ชันที่ปล่อยใช้มี commit "Release version X.Y.Z" + git tag `vX.Y.Z`
 
+## 2.0.2 — 2026-11-05
+
+- ชื่อแท็บเบราว์เซอร์เป็น **CBR-Chatbot** ตรงกับหัวเว็บ (เดิม `NEURAL_COMPARE - Dashboard`)
+- ข้อความเวลารอบนการ์ดและในแชทตรงกับของจริงบน RunPod: ปกติไม่เกิน ~30 วินาที (Modular ไม่เกิน ~1 นาที),
+  คำถามแรกตอนเซิร์ฟเวอร์ AI หลับรอ ~3–4 นาที (เดิมยังเป็นเวลาโหลดโมเดล/rerank บน CPU ~20–120 วินาที)
+- ฐานข้อมูลมีเลขเวอร์ชัน schema (`PRAGMA user_version`, แสดงใน `/api/health` เป็น `db.schema`) — แก้ schema ได้แบบเพิ่มอย่างเดียว
+  เพื่อให้ rollback กลับเวอร์ชันก่อนได้เสมอ; ฐานข้อมูลเดิมไม่มีอะไรเปลี่ยน
+- เอกสาร: `deploy/` มี config เซิร์ฟเวอร์ + คู่มือตั้งเครื่อง + ค่า RunPod, `deploy/smoke.py`, CLAUDE.md สั้นลงเหลือแต่สถานะปัจจุบัน
+
 ## 2.0.1 — 2026-11-04
 
 - **deploy แบบ release folders** (`deploy/deploy.sh`): แต่ละเวอร์ชันอยู่ใน `~/releases/vX.Y.Z` ของตัวเอง (โค้ดจาก `git archive` + `.venv` ของตัวเอง),
