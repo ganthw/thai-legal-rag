@@ -139,10 +139,17 @@ sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64�
 - **เครื่อง** `thai-legal-rag` = **CAX31** (Arm64, 8 vCPU/16GB/160GB, €20.99/เดือน + IPv4 + Backups), Nuremberg, Ubuntu 24.04, IP `<server-ip>`
   (CX43 x86 หมดทุก location ตอนสร้าง) — firewall `rag-fw` เปิดแค่ 22/80/443; SSH: `ssh -i ~/.ssh/id_ed25519_hetzner rag@<server-ip>`
   (key นี้มีอยู่แล้ว อย่าสร้างใหม่); ล็อกอินด้วยรหัสผ่าน + root ปิด, fail2ban, swap 4GB
-- **โครงบนเครื่อง**: `/home/rag/app/` = layout เดียวกับ repo (sibling folders) + `/home/rag/venv` (numpy, scipy, faiss-cpu, huggingface_hub, requests
-  — ไม่มี torch เพราะ encoder/reranker/LLM อยู่บน RunPod) + `/home/rag/app/.env` (chmod 600; production flags ข้างล่าง)
-- **อัปโค้ด**: ไม่มี git remote — ส่งไฟล์ที่ git track (+ไฟล์ใหม่) ด้วย `git ls-files -co --exclude-standard | grep -v -F -e rag_webapp/data/ -e .env | tar -cf - -T - | ssh ... 'tar -xf - -C ~/app'`
-  แล้ว `sudo systemctl restart rag-webapp` (โหลด index ~10 วิ, RAM ~6.5GB) — ข้อมูลใหญ่อัปแล้วด้วย tar ผ่าน ssh (judgments_json ไม่รวม judgments.jsonl)
+- **โครงบนเครื่อง (release folders, ตั้งแต่ v2.0.1)**: `~/releases/vX.Y.Z/` = โค้ดของ tag นั้น (`git archive`; `.gitattributes` export-ignore
+  tests/frontend/design/worker/CLAUDE.md) + `.venv` ของตัวเอง (จาก `rag_webapp/requirements-server.txt` ที่ pin ไว้ — ไม่มี torch เพราะ
+  encoder/reranker/LLM อยู่บน RunPod) + `VERSION` (แสดงใน `/api/health` เป็น `version`) — `~/shared/` = ข้อมูลที่ทุก release ใช้ร่วม
+  (judgments_json, embedding_index/data, rag_pipeline/data, rag_pipeline/embeddings, rag_webapp/data = app.db + backups, `.env` chmod 600)
+  symlink เข้าแต่ละ release — `~/app` = symlink ไป release ที่รันอยู่ (systemd/Caddy/timer รู้จักแค่ `~/app`, ExecStart = `~/app/.venv/bin/python`),
+  `~/releases/.previous` = release ก่อนหน้า; เก็บไว้แค่ current + previous (เก่ากว่านั้นเอาจาก git tag)
+- **deploy** (จากเครื่อง local, Git Bash): `deploy/deploy.sh vX.Y.Z` = รัน tests ของ tag ใน worktree สะอาด → อัป `git archive` ไป `~/releases/<tag>`
+  (ไม่เขียนทับ release ที่เสร็จแล้ว — แก้แล้วให้ออก tag ใหม่) → link shared → สร้าง .venv → backup app.db (`data/backups/pre-deploy/`) → สลับ `~/app`
+  → restart → รอ `/api/health` (db + index ok + version ตรง) ไม่ขึ้นใน ~2 นาที = ถอยกลับเองอัตโนมัติ → ลบ release เก่า → ขยับ branch `live`
+  — `deploy/deploy.sh rollback` = กลับไป release ก่อนหน้า (~10 วิ), `deploy/deploy.sh status` = ดูว่ารันอะไร + health;
+  restart โหลด index ~10 วิ, RAM ~6.5GB; ข้อมูลใหญ่ใน `~/shared` อัปครั้งเดียวด้วย tar ผ่าน ssh (judgments_json ไม่รวม judgments.jsonl)
 - **service** `rag-webapp` (systemd, `MemoryMax=13G`) ฟัง 127.0.0.1:8000; **Caddy** (`/etc/caddy/Caddyfile`) ทำ HTTPS ให้ sslip.io อัตโนมัติ,
   `flush_interval -1` สำหรับ streaming, http://IP redirect ไป https
 - **env สำหรับ production** (ปิดหมดเป็น default ตอนรัน local): `RAG_REGISTRATION_CLOSED=1` (ปุ่มสมัครเป็นสีเทา, register → 403),
@@ -151,7 +158,7 @@ sparse ชนะ BM25 ทุก tier (tier 4 strict Hit@5 .56→.58, Hit@20 .64�
 - **บัญชี**: สร้างด้วย `rag_webapp/manage_users.py` (add/passwd/list) บนเซิร์ฟเวอร์ — user0001–user0010 รหัสสุ่ม 6 หลัก,
   โพยอยู่ที่ `Desktop/RAG webapp accounts.txt` (นอก repo) — `app.db` บนเซิร์ฟเวอร์เป็นคนละไฟล์กับในเครื่อง ห้ามอัปทับ
 - **backup `app.db`** (2026-10-26): `rag_webapp/backup_db.py` (SQLite online-backup API → `PRAGMA integrity_check` → gzip, เก็บ 14 ไฟล์ล่าสุด)
-  รันทุกวัน 03:30 (เวลาไทย) ด้วย systemd `rag-db-backup.timer` → `~/app/rag_webapp/data/backups/` (chmod 700/600; อยู่ใน `data/` จึงไม่โดน tar อัปโค้ดทับ)
+  รันทุกวัน 03:30 (เวลาไทย) ด้วย systemd `rag-db-backup.timer` → `~/app/rag_webapp/data/backups/` (chmod 700/600; อยู่ใน `~/shared/rag_webapp/data/` จึงไม่ขึ้นกับ release)
   + Hetzner Backups (snapshot ทั้งเครื่อง) — **ลบเครื่องแล้ว backup ของ Hetzner หายด้วย** → ดึงสำเนามาเครื่อง local ก่อน:
   `scp -i ~/.ssh/id_ed25519_hetzner "rag@<server-ip>:app/rag_webapp/data/backups/app-*.db.gz" ~/Desktop/thai-legal-rag-db-backups/`
   กู้คืน: `sudo systemctl stop rag-webapp` → `gunzip -c <ไฟล์> > data/app.db` → `sudo systemctl start rag-webapp`
@@ -239,12 +246,12 @@ POST /api/warmup + หน้าเว็บส่ง warmup ทุก 5 นา�
 รัน local ใช้ Ollama เป็น default หรือตั้ง `RAG_LLM_BACKEND=runpod` ใน `.env`
 
 **ก่อน deploy ใช้จริง**: รัน `python -m unittest discover -s tests -v` จากในโฟลเดอร์นี้ก่อนเสมอ
-(177 tests, ~6 วินาที, HTTP tests ใช้ FastAPI TestClient + session cookie จริงบน db ชั่วคราว, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
+(179 tests, ~7 วินาที, HTTP tests ใช้ FastAPI TestClient + session cookie จริงบน db ชั่วคราว, ไม่พึ่ง Ollama/GPU — คุม regression ของ business logic เช่น JSON-fence
 stripping, sub-query truncation, case_number dedup, error→HTTP-status mapping) แล้วต่อด้วย smoke test
 กับ LLM จริงบน **RunPod** (`.env` ในเครื่องตั้ง `RAG_LLM_BACKEND=runpod` อยู่แล้ว — ไม่ต้องใช้ Ollama): หลัง deploy ยิงผ่าน HTTPS
 ด้วยบัญชีสำรอง **user0009** (ไม่ได้แจกใคร): หน้าแรก/static, /docs = 404, login ผิด/ถูก, การ์ด 4 ใบพร้อมกัน, stream, แชท (เช็คว่าบันทึกลง
 `chat_messages`), ดูคดี, logout — ตอน worker เย็นการ์ดแรกรอ ~3.5 นาที (2026-10-29 deploy v1.1.0: ผ่านทั้งหมด, stream token แรก 3.2 วิ, RAM anon 6.4GB)
-ย้อนกลับ: `git archive --format=tar v<เวอร์ชันเดิม> | ssh ... 'tar -xf - -C ~/app'` แล้ว restart (deploy จาก tag ด้วยวิธีเดียวกัน)
+deploy/ย้อนกลับ: `deploy/deploy.sh vX.Y.Z` / `deploy/deploy.sh rollback` (ดูหัวข้อ "Hetzner deploy")
 
 ## `.claude/` — โฟลเดอร์ config ของ Claude Code (โฟลเดอร์ระบบ)
 
