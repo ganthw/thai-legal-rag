@@ -1100,8 +1100,9 @@ def models():
 
 @app.get("/api/auth/config")
 def auth_config():
-    # Public: the login screen greys out sign-up when it's closed.
-    return {"registration_open": not REGISTRATION_CLOSED}
+    # Public: the login screen greys out sign-up when it's closed; the footer
+    # shows the version (cheaper than /api/health, which asks RunPod).
+    return {"registration_open": not REGISTRATION_CLOSED, "version": APP_VERSION}
 
 
 # ---- accounts ----

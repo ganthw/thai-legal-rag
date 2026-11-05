@@ -190,9 +190,9 @@ class DeploySettingsTests(FreshStoreTestCase):
                 self.assertEqual("; Secure" in r.headers["set-cookie"], secure)
 
     def test_registration_can_be_closed(self):
-        with patch("server.REGISTRATION_CLOSED", True):
+        with patch("server.REGISTRATION_CLOSED", True), patch("server.APP_VERSION", "v9.9.9"):
             cfg = api(None).get("/api/auth/config")
-            self.assertEqual((cfg.status_code, cfg.json()), (200, {"registration_open": False}))
+            self.assertEqual((cfg.status_code, cfg.json()), (200, {"registration_open": False, "version": "v9.9.9"}))
             r = api(None).post("/api/auth/register", json={"username": "carol", "password": "secret3"})
             self.assertEqual(r.status_code, 403)
             self.assertIsNone(self.store.verify_user("carol", "secret3"))

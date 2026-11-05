@@ -116,3 +116,15 @@ modelSelect.addEventListener('change', function () {
 export function statusWarningReplaced() { statusErrorShown = false; }
 
 I18N.onChange(function () { if (statusErrorKey) reportStatusError(statusErrorKey); });
+
+// Footer: this year + the release the server runs (/api/auth/config "version";
+// "dev" in a git checkout).
+var footerVersion = document.getElementById('footer-version');
+if (footerVersion) {
+  var footerText = '© ' + new Date().getFullYear() + ' CBR-Chatbot';
+  footerVersion.textContent = footerText;
+  fetch('/api/auth/config')
+    .then(function (r) { return r.json(); })
+    .then(function (data) { if (data && data.version) footerVersion.textContent = footerText + ' · ' + data.version; })
+    .catch(function () {});
+}
