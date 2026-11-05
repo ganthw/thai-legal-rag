@@ -315,6 +315,20 @@ class ChatLogicTests(unittest.TestCase):
         self.assertEqual(out, {"need_retrieval": True, "query": "ครอบครองปรปักษ์ที่ดินมือเปล่า", "reason": "ถามต่อ",
                                "by": "llm"})
         self.assertIn("ผู้ใช้: ครอบครองปรปักษ์", gen.call_args.args[1])  # the conversation reaches the router
+        self.assertIn("(ยังไม่ได้ค้น)", gen.call_args.args[1])
+
+    def test_route_sees_the_cases_already_found(self):
+        # Without them the router can't tell a follow-up on the same cases from
+        # a new issue, and searches again every time.
+        hist = [{"role": "user", "content": "ครอบครองปรปักษ์"},
+                {"role": "assistant", "content": "ตอบ [1]", "meta": {"passages": [
+                    {"docid": "9", "case_number": "123/2560", "law": "ป.พ.พ. มาตรา 1382", "text": "โจทก์ครอบครอง " + "ก" * 500}]}}]
+        gen = MagicMock(return_value={"need_retrieval": False, "reason": "ถามต่อในคดีเดิม"})
+        out = chat_mod.route("คดีนี้ครอบครองกี่ปี", hist, "m", gen)
+        self.assertFalse(out["need_retrieval"])
+        prompt = gen.call_args.args[1]
+        self.assertIn("[1] ฎีกาที่ 123/2560 (ป.พ.พ. มาตรา 1382): โจทก์ครอบครอง", prompt)
+        self.assertNotIn("ก" * (chat_mod.SOURCE_CHARS + 1), prompt)  # each case is cut short
 
     def test_route_no_retrieval_has_empty_query(self):
         gen = MagicMock(return_value={"need_retrieval": False, "query": "x", "reason": "ทักทาย"})

@@ -2,8 +2,9 @@
 Chat page logic: a conversational, modular RAG.
 
 Per message:
-  1. router (module "router"): the LLM reads the conversation and decides
-     whether this message needs a fresh case search, and if so rewrites it
+  1. router (module "router"): the LLM reads the conversation and the cases
+     the latest search found, decides whether this message needs a fresh
+     case search or can be answered from those cases, and if so rewrites it
      into a self-contained search query (follow-ups like "แล้วถ้าเป็นที่ดิน
      มือเปล่าล่ะ" would retrieve nothing useful as-is). Router off = always
      search, with the message as typed.
@@ -35,20 +36,28 @@ HISTORY_CHARS = 1500            # per message, so one long answer can't flood th
 NEW_CHAT_TITLE = "แชทใหม่"
 
 ROUTER_PROMPT = """คุณเป็นตัวคัดกรองของแชทบอทกฎหมายที่ค้นคำพิพากษาศาลฎีกาไทยได้
-อ่านบทสนทนาและข้อความล่าสุดของผู้ใช้ แล้วตัดสินว่าต้องค้นคำพิพากษาใหม่เพื่อตอบข้อความนี้หรือไม่
+อ่านบทสนทนา คำพิพากษาที่ค้นมาแล้ว และข้อความล่าสุดของผู้ใช้ แล้วตัดสินว่าต้องค้นคำพิพากษาใหม่หรือไม่
 
-ระบบนี้ตอบเรื่องกฎหมายได้จากคำพิพากษาที่ค้นมาเท่านั้น จึงต้องค้นทุกครั้งที่มีคำถามเกี่ยวกับกฎหมาย
-สิทธิ หน้าที่ ความรับผิด หรือข้อพิพาท ที่บทสนทนายังไม่ได้ตอบไว้ แม้จะดูเป็นคำถามทั่วไปก็ตาม
-(รวมถึงคำถามต่อเนื่องที่เปลี่ยนข้อเท็จจริงหรือขยับไปประเด็นใหม่)
-ไม่ต้องค้น: ทักทาย ขอบคุณ คุยเล่น ถามเกี่ยวกับตัวผู้ช่วย หรือขอให้จัดการกับคำตอบก่อนหน้า
-(สรุป แปล เรียบเรียงใหม่ อธิบายเพิ่มจากเอกสารที่ค้นมาแล้ว)
-ถ้าไม่แน่ใจ ให้ค้น
+ระบบนี้ตอบเรื่องกฎหมายได้จากคำพิพากษาเท่านั้น ถ้าไม่ค้นใหม่ ระบบจะตอบจาก "คำพิพากษาที่ค้นมาแล้ว" ด้านล่าง
+
+ต้องค้นใหม่ เมื่อ:
+- เป็นคำถามเกี่ยวกับกฎหมาย สิทธิ หน้าที่ ความรับผิด หรือข้อพิพาท และยังไม่มีคำพิพากษาที่ค้นมาแล้ว
+  (แม้จะดูเป็นคำถามทั่วไปก็ตาม)
+- ขยับไปประเด็นกฎหมายใหม่ หรือเปลี่ยนข้อเท็จจริงจนคำพิพากษาที่ค้นมาแล้วไม่ได้พูดถึง
+ไม่ต้องค้น เมื่อ:
+- ถามต่อในประเด็นเดิม และคำพิพากษาที่ค้นมาแล้วน่าจะตอบได้ เช่น ขอรายละเอียด เงื่อนไข เหตุผลของศาล
+  หรือผลของคดีที่อ้างไปแล้ว หรือถามว่าคดีเหล่านั้นใช้กับกรณีที่ผู้ใช้เล่ามาได้ไหม
+- ทักทาย ขอบคุณ คุยเล่น ถามเกี่ยวกับตัวผู้ช่วย หรือขอให้สรุป แปล เรียบเรียงคำตอบก่อนหน้า
+ถ้าเป็นคำถามกฎหมายแต่ไม่แน่ใจว่าคำพิพากษาที่ค้นมาแล้วครอบคลุมหรือไม่ ให้ค้น
 
 ถ้าต้องค้น ให้เขียน "query" เป็นคำถามที่สมบูรณ์ในตัวเอง แทนคำสรรพนามและบริบทจากบทสนทนาให้ครบ
 เพื่อใช้ค้นคำพิพากษาได้โดยไม่ต้องอ่านบทสนทนา
 
 บทสนทนาก่อนหน้า:
 {history}
+
+คำพิพากษาที่ค้นมาแล้วในบทสนทนานี้:
+{sources}
 
 ข้อความล่าสุดของผู้ใช้: {message}
 
@@ -104,6 +113,25 @@ def format_history(messages):
     return "\n".join(lines) if lines else "(ยังไม่มี)"
 
 
+SOURCE_CHARS = 150  # per case in the router's list: enough to tell what it is about
+
+
+def format_sources(passages):
+    """The cases a reply without a new search would answer from (the latest
+    search), one short line each, so the router can judge whether they cover
+    a follow-up instead of searching again every time."""
+    if not passages:
+        return "(ยังไม่ได้ค้น)"
+    lines = []
+    for i, p in enumerate(passages, 1):
+        text = " ".join(str(p.get("text") or "").split())
+        if len(text) > SOURCE_CHARS:
+            text = text[:SOURCE_CHARS] + " …"
+        law = f" ({p['law']})" if p.get("law") else ""
+        lines.append(f"[{i}] ฎีกาที่ {p.get('case_number', '?')}{law}: {text}")
+    return "\n".join(lines)
+
+
 def route(message, history, gen_model, generate_json, enabled=True):
     """{"need_retrieval", "query", "reason", "by"}. Malformed LLM output falls
     back to searching with the message as typed; failing to reach Ollama is
@@ -111,7 +139,9 @@ def route(message, history, gen_model, generate_json, enabled=True):
     if not enabled:
         return {"need_retrieval": True, "query": message, "reason": "ปิดตัวคัดกรองไว้ ค้นทุกข้อความ", "by": "always"}
     try:
-        out = generate_json(gen_model, ROUTER_PROMPT.format(history=format_history(history), message=message))
+        out = generate_json(gen_model, ROUTER_PROMPT.format(history=format_history(history),
+                                                            sources=format_sources(latest_passages(history)),
+                                                            message=message))
     except (RuntimeError, json.JSONDecodeError) as e:
         print(f"[chat] router failed, searching with the message as typed: {e}")
         return {"need_retrieval": True, "query": message, "reason": "ตัดสินใจไม่สำเร็จ จึงค้นด้วยข้อความเดิม",
