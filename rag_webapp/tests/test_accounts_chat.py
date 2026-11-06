@@ -397,10 +397,12 @@ class ChatRetrieveTests(unittest.TestCase):
         self.dense = MagicMock(side_effect=lambda cd, q, k, year_range: [_hit(f"{q}d", 0.5)])
         self.hybrid = MagicMock(side_effect=lambda q, ctx, pool_size, lexical, year_range: [_hit(f"{q}h", 0.4), _hit("shared", 0.3)])
         self.rerank = MagicMock(side_effect=lambda q, c, r: [dict(x, score=x["score"] + 1) for x in c])
+        self.cited = MagicMock(side_effect=lambda q, ctx, li, cits, k, exclude, year_range: [dict(_hit("c", 0.0), cited=True)])
         mods = {"pipeline": MagicMock(RetrievalContext=MagicMock()),
                 "retrieval.chunk_dense": MagicMock(chunk_search_doc_level=self.dense),
                 "retrieval.hybrid_fusion": MagicMock(hybrid_retrieve=self.hybrid),
-                "retrieval.rerank": MagicMock(rerank_candidates=self.rerank)}
+                "retrieval.rerank": MagicMock(rerank_candidates=self.rerank),
+                "retrieval.law_citations": MagicMock(cited_candidates=self.cited)}
         p = patch.dict(sys.modules, mods)
         p.start()
         self.addCleanup(p.stop)
@@ -428,6 +430,46 @@ class ChatRetrieveTests(unittest.TestCase):
         self.assertEqual(self.hybrid.call_count, 2)
         self.assertEqual(len(out), 2)
         self.assertEqual(len({c["docid"] for c in out}), 2)  # "shared" counted once
+
+    def test_citations_add_candidates_before_rerank(self):
+        mods = dict(chat_mod.DEFAULT_MODULES, decompose=False)
+        out = chat_mod.retrieve(["q"], mods, 5, (2550, None), self.models, citations=[("ป.อ.", "341")])
+        q, _ctx, law_index, cits, k = self.cited.call_args.args
+        self.assertEqual((q, law_index, cits, k), ("q", self.models.law_index, [("ป.อ.", "341")],
+                                                   chat_mod.SINGLE_QUERY_CITED_POOL))
+        self.assertEqual(self.cited.call_args.kwargs, {"exclude": {"qh", "shared"}, "year_range": (2550, None)})
+        self.assertEqual({c["docid"] for c in self.rerank.call_args.args[1]}, {"qh", "shared", "c"})  # reranked with the rest
+        self.assertIn("c", [c["docid"] for c in out])
+
+    def test_citations_need_rerank_and_a_law_index(self):
+        chat_mod.retrieve(["q"], dict(chat_mod.DEFAULT_MODULES, rerank=False), 5, None, self.models,
+                          citations=[("ป.อ.", "341")])
+        self.models.law_index = None
+        chat_mod.retrieve(["q"], chat_mod.DEFAULT_MODULES, 5, None, self.models, citations=[("ป.อ.", "341")])
+        chat_mod.retrieve(["q"], chat_mod.DEFAULT_MODULES, 5, None, MagicMock())  # no citations
+        self.cited.assert_not_called()
+
+    def test_multi_query_uses_the_smaller_cited_pool(self):
+        chat_mod.retrieve(["a", "b"], chat_mod.DEFAULT_MODULES, 5, None, self.models, citations=[(None, "420")])
+        self.assertEqual(self.cited.call_count, 2)
+        self.assertEqual(self.cited.call_args.args[4], chat_mod.MULTI_QUERY_CITED_POOL)
+
+
+class CitedSectionsTests(unittest.TestCase):
+    def test_mention_citations(self):
+        self.assertEqual(chat_mod.mention_citations(["a", "b มาตรา 341"], [("ป.อ.", "341"), (None, "83")]),
+                         ["a ป.อ. มาตรา 341 มาตรา 83", "b มาตรา 341"])
+        self.assertEqual(chat_mod.mention_citations(["a"], []), ["a"])
+
+    def test_latest_message_first_then_earlier_user_messages(self):
+        history = [{"role": "user", "content": "ป.อ. มาตรา 341"}, {"role": "assistant", "content": "มาตรา 999 ..."},
+                   {"role": "user", "content": "แล้วมาตรา 342 ล่ะ"}]
+        self.assertEqual(chat_mod.cited_sections("โกงเงินออนไลน์ ป.อ. 341", history),
+                         [("ป.อ.", "341"), (None, "342")])
+
+    def test_only_the_router_window(self):
+        history = [{"role": "user", "content": "มาตรา 1"}] + [{"role": "user", "content": "ต่อ"}] * chat_mod.HISTORY_TURNS
+        self.assertEqual(chat_mod.cited_sections("ถาม", history), [])
 
 
 # ---------------------------------------------------------------- chat API
@@ -469,9 +511,41 @@ class ChatApiTests(FreshStoreTestCase):
         prompt = open_stream.call_args.args[1]
         self.assertIn("บทสรุปย่อของคดี: ครอบครองปรปักษ์ต้องครบสิบปี", prompt)
         self.assertIn("ส่วนที่ค้นเจอ (คำวินิจฉัยของศาลฎีกา): ศาลฎีกาเห็นว่าจำเลยครอบครองโดยสงบ", prompt)
+        self.assertEqual(retrieve.call_args.kwargs, {"citations": []})
         passages = self.store.get_chat(self.alice["id"], chat["id"])["messages"][-1]["meta"]["passages"]
         self.assertEqual([(p["short_text"], p["section"]) for p in passages],
                          [("ครอบครองปรปักษ์ต้องครบสิบปี", "supreme_court"), ("", None)])  # 12: no record -> chunk alone
+
+    @patch("server.ollama_open_stream")
+    @patch("server.ollama_generate_json")
+    @patch("chat.retrieve", return_value=[])
+    def test_search_turn_passes_cited_sections(self, retrieve, gen_json, open_stream):
+        gen_json.return_value = {"need_retrieval": True, "query": "หลอกขายของออนไลน์", "reason": ""}
+        open_stream.return_value = (ollama_ndjson({"done": True}), 0)
+        chat = self._chat()
+        self.store.add_message(chat["id"], "user", "ขอฎีกา ป.อ. มาตรา 341")
+        self.store.add_message(chat["id"], "assistant", "ช่วยเล่ารายละเอียดเพิ่ม")
+        self._send(chat["id"], "เขารับเงินแล้วไม่ส่งของ", modules={"decompose": False})
+        self.assertEqual(retrieve.call_args.kwargs, {"citations": [("ป.อ.", "341")]})
+        self.assertEqual(retrieve.call_args.args[0], ["หลอกขายของออนไลน์"])  # an earlier message's number: router's call
+        reply = self.store.get_chat(self.alice["id"], chat["id"])["messages"][-1]
+        self.assertEqual(reply["meta"]["citations"], [["ป.อ.", "341"]])
+        self.assertNotIn("search_queries", reply["meta"])
+
+    @patch("server.ollama_open_stream")
+    @patch("server.ollama_generate_json")
+    @patch("chat.retrieve", return_value=[])
+    @patch("server.modular_rag")
+    def test_number_in_latest_message_is_kept_in_every_search(self, mod_rag, retrieve, gen_json, open_stream):
+        gen_json.return_value = {"need_retrieval": True, "query": "ฉ้อโกงออนไลน์", "reason": ""}
+        mod_rag._decompose.return_value = ["หลอกลวงขายของ", "ป.อ. มาตรา 341 องค์ประกอบ"]
+        open_stream.return_value = (ollama_ndjson({"done": True}), 0)
+        chat = self._chat()
+        self._send(chat["id"], "ขายของออนไลน์แล้วไม่ส่งของ ผิด ป.อ. 341 ไหม")
+        self.assertEqual(retrieve.call_args.args[0], ["หลอกลวงขายของ ป.อ. มาตรา 341", "ป.อ. มาตรา 341 องค์ประกอบ"])
+        reply = self.store.get_chat(self.alice["id"], chat["id"])["messages"][-1]
+        self.assertEqual(reply["meta"]["sub_queries"], ["หลอกลวงขายของ", "ป.อ. มาตรา 341 องค์ประกอบ"])
+        self.assertEqual(reply["meta"]["search_queries"], ["หลอกลวงขายของ ป.อ. มาตรา 341", "ป.อ. มาตรา 341 องค์ประกอบ"])
 
     @patch("server.ollama_open_stream")
     @patch("server.ollama_generate_json")

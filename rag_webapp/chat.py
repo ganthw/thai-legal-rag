@@ -52,6 +52,8 @@ ROUTER_PROMPT = """คุณเป็นตัวคัดกรองของ�
 
 ถ้าต้องค้น ให้เขียน "query" เป็นคำถามที่สมบูรณ์ในตัวเอง แทนคำสรรพนามและบริบทจากบทสนทนาให้ครบ
 เพื่อใช้ค้นคำพิพากษาได้โดยไม่ต้องอ่านบทสนทนา
+- ถ้าผู้ใช้ค่อยๆ เล่ารายละเอียดเพิ่มเกี่ยวกับเรื่องเดิม ให้รวมรายละเอียดทุกข้อที่ผู้ใช้เล่ามาไว้ใน query
+- คงเลขมาตรา ชื่อกฎหมาย และตัวเลขที่ผู้ใช้พิมพ์ (เช่น จำนวนเงิน ระยะเวลา) ไว้ตามเดิม ห้ามตัดทิ้งหรือแก้
 
 บทสนทนาก่อนหน้า:
 {history}
@@ -158,11 +160,48 @@ def route(message, history, gen_model, generate_json, enabled=True):
             "by": "llm"}
 
 
-def retrieve(queries, modules, top_k, year_range, models):
+SINGLE_QUERY_CITED_POOL = 20   # extra candidates citing the มาตรา the user named
+MULTI_QUERY_CITED_POOL = 10
+
+
+def cited_sections(message, history):
+    """Statute citations (code, มาตรา) in the user's latest message and their
+    earlier messages within the window the router reads -- a number given
+    early still counts while the user adds details over the next turns."""
+    from retrieval.law_citations import parse_citations
+    earlier = [m["content"] for m in history if m["role"] == "user"][-(HISTORY_TURNS // 2):]
+    out = []
+    for text in [message] + earlier[::-1]:  # newest first
+        for cit in parse_citations(text):
+            if cit not in out:
+                out.append(cit)
+    return out
+
+
+def mention_citations(queries, citations):
+    """Each search query naming none of `citations`' sections gets them
+    appended ("... ป.อ. มาตรา 341"), so the sparse match and the reranker see
+    the number even when the router or the decomposition dropped it. For the
+    citations in the user's latest message only: an earlier message's number
+    is the router's to carry or drop (the topic may have moved on)."""
+    if not citations:
+        return list(queries)
+    from retrieval.law_citations import parse_citations
+    wanted = {section for _, section in citations}
+    suffix = " ".join(f"{code} มาตรา {section}" if code else f"มาตรา {section}" for code, section in citations)
+    return [q if wanted & {s for _, s in parse_citations(q)} else f"{q} {suffix}" for q in queries]
+
+
+def retrieve(queries, modules, top_k, year_range, models, citations=()):
     """Cases for the chat, best first. `models` is server.retrieval_models.
     Each query is searched on its own (dense or hybrid, reranked if on), then
     pooled by the best score each case got across queries; `query` on each
-    result is the one it scored that best for."""
+    result is the one it scored that best for.
+
+    citations: [(code, มาตรา)] the user named (cited_sections). With rerank
+    on, cases citing them are added to each query's pool -- never filtered
+    or rescored, the reranker alone decides -- so a wrong or approximate
+    number costs nothing but a slightly larger pool."""
     from pipeline import RetrievalContext
     from retrieval.chunk_dense import chunk_search_doc_level
 
@@ -186,6 +225,11 @@ def retrieve(queries, modules, top_k, year_range, models):
             cands = chunk_search_doc_level(ctx.chunk_dense, q, k=pool, year_range=year_range)
         if modules["rerank"]:
             from retrieval.rerank import rerank_candidates
+            if citations and models.law_index is not None:
+                from retrieval.law_citations import cited_candidates
+                extra = SINGLE_QUERY_CITED_POOL if len(queries) == 1 else MULTI_QUERY_CITED_POOL
+                cands = cands + cited_candidates(q, ctx, models.law_index, citations, extra,
+                                                 exclude={c["docid"] for c in cands}, year_range=year_range)
             cands = rerank_candidates(q, cands, ctx.reranker)
         for c in cands:
             if c["docid"] not in pooled or c["score"] > pooled[c["docid"]]["score"]:

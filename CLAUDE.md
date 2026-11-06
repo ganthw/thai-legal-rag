@@ -54,10 +54,11 @@ src/pipeline.py              retrieve()/generate()
 src/retrieval/               dense, chunk_dense, sparse, hybrid_fusion, rerank, query_rewrite, year_filter
                              remote_models.py = client RunPod (encoder + reranker + LLM, RemoteOCR)
                              case_files.py = chunk + ค้น hybrid ในสำนวนที่ผู้ใช้อัปโหลด (เก็บใน SQLite ไม่ใช้ FAISS)
+                             law_citations.py = อ่านมาตราจากคำถาม/ฟิลด์ law → เติมคดีที่อ้างมาตรานั้นเข้ากองก่อน rerank
                              สคริปต์ build: chunk_builder, build_chunk_embeddings, merge_chunk_embeddings, build_doc_sparse
 src/generation/              generate_answer.py, prompts.py, case_analysis.py (เทียบสำนวนกับฎีกา ข้างล่าง)
 worker/                      RunPod worker ตัวเดียว: query encoder (dense+sparse) + reranker + LLM (vLLM) — ดู deploy/runpod.md
-tests/                       47 tests (client RunPod, OCR, case_analysis)
+tests/                       68 tests (client RunPod, OCR, case_analysis, context block, มาตรา)
 data/                        judgment_chunks.jsonl (535,398 chunks ตัดตามโครงสร้างคำพิพากษา), docid_index.json — ไม่อยู่ใน git
 embeddings/                  judgment_chunks_bge-m3-nitibench/ (~5.4GB), doc_sparse_bge-m3-nitibench/doc_sparse.npz (ฝั่ง lexical)
 ```
@@ -73,7 +74,8 @@ sparse ชนะ BM25 (Hit@5 .56→.58, Hit@20 .64→.73); โมเดลให
 
 ```
 server.py        FastAPI (uvicorn ใน main()); route เป็น def ธรรมดา (thread pool); error ทุกตัวเป็น JSON {"error"}; ปิด /docs
-chat.py          แชท: LLM router ตัดสินว่าต้องค้นไหม + เขียนคำค้นใหม่; โมดูล router/decompose/hybrid/rerank
+chat.py          แชท: LLM router ตัดสินว่าต้องค้นไหม + เขียนคำค้นใหม่; โมดูล router/decompose/hybrid/rerank;
+                 LLM ได้บทสรุปย่อของคดีคู่กับ chunk ที่ค้นเจอ; มาตราที่ผู้ใช้ระบุ = เติมผู้สมัครก่อน rerank (ไม่กรอง/ไม่ดันคะแนน)
 cases.py         สำนวน: ตรวจชนิดไฟล์จากเนื้อไฟล์, อ่าน PDF/DOCX/TXT, สแกน → OCR, chunk + embed เบื้องหลัง,
                  **ลบไฟล์ต้นฉบับทันทีหลังอ่าน** เก็บแค่ข้อความ/chunk/vector
 db.py            SQLite data/app.db: users (PBKDF2), sessions, compare_runs, chats, chat_messages, llm_usage,
@@ -83,7 +85,7 @@ static/js/       ES modules (main.js เป็นทางเข้า; i18n.js 
 static/app.css   CSS ที่ build แล้ว (commit ไว้) — ซอร์สใน frontend/ (Tailwind 3.4.17): แก้แล้ว `npm run build` ในโฟลเดอร์นั้น
 manage_users.py  สร้าง/เปลี่ยนรหัสบัญชี; backup_db.py (backup รายวัน); runpod_watchdog.py (ปลุก worker ที่ค้าง)
 requirements.txt / requirements-server.txt   dev / ที่เซิร์ฟเวอร์ติดตั้ง (pin ทุกตัว)
-tests/           unit tests 185 ตัว (~6 วิ, TestClient + db ชั่วคราว, ไม่ใช้ GPU/LLM จริง) + e2e_ui.py (Playwright, รันแยก)
+tests/           unit tests 196 ตัว (~6 วิ, TestClient + db ชั่วคราว, ไม่ใช้ GPU/LLM จริง) + e2e_ui.py (Playwright, รันแยก)
 ```
 
 API หลัก: `/api/auth/*`, `/api/health` (public: db/index/llm/version), `/api/generate{,_naive,_advanced,_modular}`

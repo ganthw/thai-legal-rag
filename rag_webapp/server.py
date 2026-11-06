@@ -502,6 +502,7 @@ class RetrievalModels:
         self.chunk_dense = None
         self.sparse = None
         self.reranker = None
+        self.law_index = None  # statute citation -> cases citing it (retrieval/law_citations.py)
         self.winner = None
         self._load_error = None
         self.remote_encoder = None
@@ -589,8 +590,10 @@ class RetrievalModels:
                     from retrieval.rerank import Reranker
                     print(f"[retrieval-models] loading reranker ({rag_pipeline_config.RERANKER_MODEL})...")
                     self.reranker = Reranker(device=rag_pipeline_config.RETRIEVAL_DEVICE)
+                from retrieval.law_citations import LawIndex
+                self.law_index = LawIndex(self.chunk_dense.meta, self.chunk_dense.docid_to_rows)
                 self.sparse = sparse
-                print(f"[retrieval-models] sparse + reranker ready in {time.time() - t0:.1f}s")
+                print(f"[retrieval-models] sparse + reranker + law index ready in {time.time() - t0:.1f}s")
             except Exception as e:  # noqa: BLE001 -- surfaced to callers, not swallowed
                 traceback.print_exc()
                 self._load_error = str(e)
@@ -678,6 +681,7 @@ DECOMPOSE_PROMPT = """คุณเป็นผู้เชี่ยวชาญ�
 อ่านคำถามนี้แล้วแยกออกเป็นประเด็นย่อยที่ต้องค้นหาทีละประเด็น (อย่างน้อย 1 ไม่เกิน 4 ประเด็น)
 เพื่อให้แต่ละประเด็นค้นคืนเอกสารได้ตรงประเด็นมากกว่าการค้นด้วยคำถามเดิมทั้งก้อนเดียว
 ห้ามเติมข้อเท็จจริงใหม่ที่ไม่มีในคำถามเดิม ถ้าคำถามมีประเด็นเดียวอยู่แล้วให้ตอบประเด็นเดียวพอ
+ถ้าคำถามระบุเลขมาตรา ชื่อกฎหมาย หรือตัวเลขอื่น ให้คงไว้ตามที่เขียนในประเด็นย่อยที่เกี่ยวข้อง ห้ามตัดทิ้งหรือแก้
 
 คำถามเดิม: {question}
 
@@ -1348,8 +1352,15 @@ def chat_reply_events(chat_id, content, model, modules, filters, history, user_m
             if modules["decompose"]:
                 queries = modular_rag._decompose(decision["query"], model)
                 meta["sub_queries"] = queries
+            citations = chat_mod.cited_sections(content, history)
+            if citations:
+                meta["citations"] = citations
+                from retrieval.law_citations import parse_citations
+                searched = chat_mod.mention_citations(queries, parse_citations(content))
+                if searched != queries:
+                    meta["search_queries"] = queries = searched
             found = chat_mod.retrieve(queries, modules, filters["top_k"] or chat_mod.DEFAULT_TOP_K,
-                                      year_range_of(filters), retrieval_models)
+                                      year_range_of(filters), retrieval_models, citations=citations)
             passages = [with_headnote(chat_mod.passage_record(p)) for p in found]
             meta["passages"] = passages
             meta["retrieved"] = display_sources(passages)
