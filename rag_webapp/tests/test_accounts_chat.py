@@ -455,6 +455,34 @@ class ChatRetrieveTests(unittest.TestCase):
         self.assertEqual(self.cited.call_args.args[4], chat_mod.MULTI_QUERY_CITED_POOL)
 
 
+class NamedCasesTests(unittest.TestCase):
+    def models(self):
+        from retrieval.case_numbers import CaseNumberIndex
+        m = MagicMock()
+        m.case_index = CaseNumberIndex([{"case_number": "คำพิพากษาศาลฎีกาที่ 52/2567"},
+                                        {"case_number": "คำพิพากษาศาลฎีกาที่ 52/2567"}], {"7": [0], "8": [1]})
+        m.chunk_dense.best_chunk_for_doc.side_effect = lambda emb, docid: dict(_hit(docid, 0.2), section="facts")
+        return m
+
+    def test_every_record_of_a_named_case_and_the_missing_ones(self):
+        hits, missing = chat_mod.named_cases(["52/2567", "1/2500"], "q", self.models())
+        self.assertEqual([(h["docid"], h["score"], h["named"]) for h in hits], [("7", 1.0, True), ("8", 1.0, True)])
+        self.assertEqual(missing, ["1/2500"])
+
+    def test_router_no_search_is_overridden_for_a_case_not_in_hand(self):
+        no = {"need_retrieval": False, "query": "", "reason": "", "by": "llm"}
+        history = [{"role": "assistant", "content": "x", "meta": {"passages": [
+            {"case_number": "คำพิพากษาศาลฎีกาที่ 52/2567", "text": "t"}]}}]
+        self.assertIs(chat_mod.search_named_cases(no, "ฎีกา 52/2567 ว่าไง", ["52/2567"], history), no)
+        forced = chat_mod.search_named_cases(no, "แล้วฎีกา 99/2567 ล่ะ", ["99/2567"], history)
+        self.assertEqual((forced["need_retrieval"], forced["query"], forced["by"]), (True, "แล้วฎีกา 99/2567 ล่ะ", "case_number"))
+        self.assertIs(chat_mod.search_named_cases(no, "ขอบคุณ", [], history), no)
+
+    def test_missing_case_note_in_prompt(self):
+        prompt = chat_mod.build_prompt("ฎีกา 1/2500", [], [], searched=True, missing_cases=["1/2500"])
+        self.assertIn("ไม่พบ คำพิพากษาศาลฎีกาที่ 1/2500 ในฐานข้อมูล", prompt)
+
+
 class CitedSectionsTests(unittest.TestCase):
     def test_mention_citations(self):
         self.assertEqual(chat_mod.mention_citations(["a", "b มาตรา 341"], [("ป.อ.", "341"), (None, "83")]),
@@ -515,6 +543,25 @@ class ChatApiTests(FreshStoreTestCase):
         passages = self.store.get_chat(self.alice["id"], chat["id"])["messages"][-1]["meta"]["passages"]
         self.assertEqual([(p["short_text"], p["section"]) for p in passages],
                          [("ครอบครองปรปักษ์ต้องครบสิบปี", "supreme_court"), ("", None)])  # 12: no record -> chunk alone
+
+    @patch("server.ollama_open_stream")
+    @patch("server.ollama_generate_json")
+    @patch("chat.retrieve")
+    @patch("chat.named_cases")
+    @patch.object(server.case_store, "get", return_value=None)
+    def test_named_case_comes_first(self, _case_get, named, retrieve, gen_json, open_stream):
+        gen_json.return_value = {"need_retrieval": True, "query": "เนื้อความของฎีกา 52/2567", "reason": ""}
+        named.return_value = ([dict(_hit("703979", 1.0), case_number="52/2567")], ["1/2500"])
+        retrieve.return_value = [_hit("11", 0.9), _hit("703979", 0.5), _hit("12", 0.8)]
+        open_stream.return_value = (ollama_ndjson({"done": True}), 0)
+        chat = self._chat()
+        self._send(chat["id"], "ฎีกาที่ 52/2567 กับ 1/2500 ว่าอย่างไร", modules={"decompose": False},
+                   filters={"top_k": 2})
+        self.assertEqual(named.call_args.args[:2], (["52/2567", "1/2500"], "เนื้อความของฎีกา 52/2567"))
+        reply = self.store.get_chat(self.alice["id"], chat["id"])["messages"][-1]
+        self.assertEqual([p["docid"] for p in reply["meta"]["passages"]], ["703979", "11"])  # pinned, deduped, top_k
+        self.assertEqual(reply["meta"]["missing_cases"], ["1/2500"])
+        self.assertIn("ไม่พบ คำพิพากษาศาลฎีกาที่ 1/2500", open_stream.call_args.args[1])
 
     @patch("server.ollama_open_stream")
     @patch("server.ollama_generate_json")

@@ -192,6 +192,41 @@ def mention_citations(queries, citations):
     return [q if wanted & {s for _, s in parse_citations(q)} else f"{q} {suffix}" for q in queries]
 
 
+def search_named_cases(decision, message, numbers, history):
+    """The router's decision, turned into a search when the message names a
+    case number that the latest search did not find -- that case can only
+    come from a search (the router can't know it isn't in hand)."""
+    if decision["need_retrieval"] or not numbers:
+        return decision
+    from retrieval.case_numbers import parse_case_numbers
+    in_hand = {n for p in latest_passages(history) or [] for n in parse_case_numbers(p.get("case_number"))}
+    if set(numbers) <= in_hand:
+        return decision
+    return {"need_retrieval": True, "query": message, "reason": "ระบุเลขคดีที่ยังไม่ได้ค้น", "by": "case_number"}
+
+
+def named_cases(numbers, query, models):
+    """(hits, missing): every record of each case number the user named
+    (one judgment may be several records, one per headnote), each as its
+    chunk best matching `query`, ahead of the search results whatever their
+    score or the year filter -- and the numbers not in the corpus."""
+    models.ensure_chunk_dense()
+    models.raise_if_failed()
+    hits, missing, query_emb = [], [], None
+    for number in numbers:
+        docids = models.case_index.docids(number) if models.case_index is not None else []
+        if not docids:
+            missing.append(number)
+            continue
+        for docid in docids:
+            if query_emb is None:
+                query_emb = models.chunk_dense.encode_query(query)
+            hit = models.chunk_dense.best_chunk_for_doc(query_emb, docid)
+            if hit is not None and all(h["docid"] != docid for h in hits):
+                hits.append(dict(hit, score=1.0, named=True))
+    return hits, missing
+
+
 def retrieve(queries, modules, top_k, year_range, models, citations=()):
     """Cases for the chat, best first. `models` is server.retrieval_models.
     Each query is searched on its own (dense or hybrid, reranked if on), then
@@ -246,9 +281,14 @@ def latest_passages(history):
     return None
 
 
-def build_prompt(message, history, passages, searched):
+MISSING_CASES_NOTE = ("หมายเหตุจากระบบ: ไม่พบ {cases} ในฐานข้อมูลคำพิพากษาของระบบ "
+                      "ให้แจ้งผู้ใช้ตามจริง และห้ามแต่งเนื้อหาของคดีดังกล่าว\n\n")
+
+
+def build_prompt(message, history, passages, searched, missing_cases=None):
     """Generation prompt. `passages` may come from this turn's search or
-    (searched=False) be carried over from an earlier one."""
+    (searched=False) be carried over from an earlier one. missing_cases:
+    case numbers the user named that the corpus doesn't have."""
     if passages:
         heading = "เอกสารอ้างอิง:" if searched else "เอกสารอ้างอิง (จากการค้นครั้งล่าสุดในบทสนทนานี้):"
         context_section = heading + "\n" + format_context_block(passages) + "\n\n"
@@ -256,6 +296,9 @@ def build_prompt(message, history, passages, searched):
     else:
         context_section = ""
         instructions = NO_CONTEXT_INSTRUCTIONS
+    if missing_cases:
+        context_section += MISSING_CASES_NOTE.format(
+            cases=", ".join(f"คำพิพากษาศาลฎีกาที่ {n}" for n in missing_cases))
     return CHAT_PROMPT.format(instructions=instructions, history=format_history(history),
                               context_section=context_section, message=message)
 

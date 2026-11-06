@@ -503,6 +503,7 @@ class RetrievalModels:
         self.sparse = None
         self.reranker = None
         self.law_index = None  # statute citation -> cases citing it (retrieval/law_citations.py)
+        self.case_index = None  # case number -> docids (retrieval/case_numbers.py)
         self.winner = None
         self._load_error = None
         self.remote_encoder = None
@@ -560,6 +561,8 @@ class RetrievalModels:
                     print(f"[retrieval-models] query encoder + reranker: {rag_pipeline_config.MODEL_ENDPOINT}")
                 self.chunk_dense = ChunkDenseRetriever(model_key, device=rag_pipeline_config.RETRIEVAL_DEVICE,
                                                        load_embeddings=True, remote_encoder=self.remote_encoder)
+                from retrieval.case_numbers import CaseNumberIndex
+                self.case_index = CaseNumberIndex(self.chunk_dense.meta, self.chunk_dense.docid_to_rows)
                 self.winner = model_key
                 print(f"[retrieval-models] chunk index ready in {time.time() - t0:.1f}s")
             except Exception as e:  # noqa: BLE001 -- surfaced to callers, not swallowed
@@ -1342,6 +1345,9 @@ def chat_reply_events(chat_id, content, model, modules, filters, history, user_m
         decision = chat_mod.route(content, history, model,
                                   lambda m, p: llm_generate_json(m, p, "chat_router"),
                                   enabled=modules["router"])
+        from retrieval.case_numbers import parse_case_numbers
+        numbers = parse_case_numbers(content)
+        decision = chat_mod.search_named_cases(decision, content, numbers, history)
         meta["route"] = decision
         meta["route_elapsed_sec"] = round(time.time() - t0, 2)
         yield {"type": "route", **decision, "elapsed_sec": meta["route_elapsed_sec"]}
@@ -1359,15 +1365,23 @@ def chat_reply_events(chat_id, content, model, modules, filters, history, user_m
                 searched = chat_mod.mention_citations(queries, parse_citations(content))
                 if searched != queries:
                     meta["search_queries"] = queries = searched
-            found = chat_mod.retrieve(queries, modules, filters["top_k"] or chat_mod.DEFAULT_TOP_K,
-                                      year_range_of(filters), retrieval_models, citations=citations)
+            top_k = filters["top_k"] or chat_mod.DEFAULT_TOP_K
+            found = chat_mod.retrieve(queries, modules, top_k, year_range_of(filters), retrieval_models,
+                                      citations=citations)
+            if numbers:
+                named, missing = chat_mod.named_cases(numbers, queries[0], retrieval_models)
+                if missing:
+                    meta["missing_cases"] = missing
+                named_ids = {c["docid"] for c in named}
+                found = (named + [c for c in found if c["docid"] not in named_ids])[:top_k]
             passages = [with_headnote(chat_mod.passage_record(p)) for p in found]
             meta["passages"] = passages
             meta["retrieved"] = display_sources(passages)
             meta["retrieval_elapsed_sec"] = round(time.time() - t1, 2)
             yield {"type": "retrieval", "retrieved": meta["retrieved"], "sub_queries": meta.get("sub_queries"),
                    "retrieval_elapsed_sec": meta["retrieval_elapsed_sec"]}
-            prompt = chat_mod.build_prompt(content, history, passages, searched=True)
+            prompt = chat_mod.build_prompt(content, history, passages, searched=True,
+                                           missing_cases=meta.get("missing_cases"))
         else:
             passages = chat_mod.latest_passages(history)
             if passages:

@@ -23,7 +23,7 @@ GENERATION_SYSTEM_PROMPT = """คุณเป็นผู้ช่วยด้�
 ตอบเป็นภาษาไทย กระชับ ชัดเจน และระบุหมายเลขเอกสารอ้างอิง [1],[2],... ประกอบทุกข้อความที่มาจากเอกสาร"""
 
 
-HEADNOTE_CHARS = 1500  # ~90% of headnotes fit whole; the longest run to ~20k chars
+HEADNOTE_CHARS = 3000  # ~98.7% of headnotes fit whole (1,424 of 113,215 are longer; the longest ~20k chars)
 
 # Where a body chunk sits in the judgment (common/judgment_chunker.py STAGES).
 SECTION_LABELS = {
