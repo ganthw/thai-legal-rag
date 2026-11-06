@@ -456,8 +456,43 @@ class ChatApiTests(FreshStoreTestCase):
     @patch("server.ollama_open_stream")
     @patch("server.ollama_generate_json")
     @patch("chat.retrieve")
+    @patch.object(server.case_store, "get")
+    def test_search_turn_sends_headnote_with_matched_chunk(self, case_get, retrieve, gen_json, open_stream):
+        case_get.side_effect = lambda docid: {"11": {"short_text": "ครอบครองปรปักษ์ต้องครบสิบปี"}}.get(docid)
+        gen_json.return_value = {"need_retrieval": True, "query": "q", "reason": ""}
+        retrieve.return_value = [dict(_hit("11", 0.9), text="ศาลฎีกาเห็นว่าจำเลยครอบครองโดยสงบ", section="supreme_court"),
+                                 _hit("12", 0.8)]
+        open_stream.return_value = (ollama_ndjson({"done": True}), 0)
+        chat = self._chat()
+        self._send(chat["id"], "q", modules={"decompose": False})
+
+        prompt = open_stream.call_args.args[1]
+        self.assertIn("บทสรุปย่อของคดี: ครอบครองปรปักษ์ต้องครบสิบปี", prompt)
+        self.assertIn("ส่วนที่ค้นเจอ (คำวินิจฉัยของศาลฎีกา): ศาลฎีกาเห็นว่าจำเลยครอบครองโดยสงบ", prompt)
+        passages = self.store.get_chat(self.alice["id"], chat["id"])["messages"][-1]["meta"]["passages"]
+        self.assertEqual([(p["short_text"], p["section"]) for p in passages],
+                         [("ครอบครองปรปักษ์ต้องครบสิบปี", "supreme_court"), ("", None)])  # 12: no record -> chunk alone
+
+    @patch("server.ollama_open_stream")
+    @patch("server.ollama_generate_json")
+    @patch("chat.retrieve")
+    @patch.object(server.case_store, "get", side_effect=OSError("judgments_json missing"))
+    def test_search_turn_without_headnotes_still_answers(self, _case_get, retrieve, gen_json, open_stream):
+        gen_json.return_value = {"need_retrieval": True, "query": "q", "reason": ""}
+        retrieve.return_value = [_hit("11", 0.9)]
+        open_stream.return_value = (ollama_ndjson({"response": "ok"}, {"done": True}), 0)
+        chat = self._chat()
+        events = read_events(self._send(chat["id"], "q", modules={"decompose": False}))
+        self.assertEqual(events[-1]["type"], "done")
+        self.assertNotIn("บทสรุปย่อของคดี:", open_stream.call_args.args[1])
+        self.assertIn("11/2560 (2560)\n    t\n", open_stream.call_args.args[1])  # the chunk alone, as before
+
+    @patch("server.ollama_open_stream")
+    @patch("server.ollama_generate_json")
+    @patch("chat.retrieve")
     @patch("server.modular_rag")
-    def test_search_turn_streams_and_saves(self, mod_rag, retrieve, gen_json, open_stream):
+    @patch.object(server.case_store, "get", return_value=None)
+    def test_search_turn_streams_and_saves(self, _case_get, mod_rag, retrieve, gen_json, open_stream):
         gen_json.return_value = {"need_retrieval": True, "query": "ครอบครองปรปักษ์ใช้เวลากี่ปี", "reason": "ถามข้อกฎหมาย"}
         mod_rag._decompose.return_value = ["ระยะเวลาครอบครองปรปักษ์", "เจตนาเป็นเจ้าของ"]
         retrieve.return_value = [_hit("11", 0.9), _hit("12", 0.8)]

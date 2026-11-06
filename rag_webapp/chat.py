@@ -77,7 +77,9 @@ CHAT_PROMPT = """คุณเป็นผู้ช่วยด้านกฎห
 WITH_CONTEXT_INSTRUCTIONS = """ตอบเรื่องกฎหมายโดยอ้างอิงจากคำพิพากษาศาลฎีกาในเอกสารอ้างอิงด้านล่างเท่านั้น
 ห้ามอ้างอิงมาตรากฎหมายหรือคำพิพากษาที่ไม่ปรากฏในเอกสารอ้างอิง
 หากเอกสารไม่เพียงพอต่อการตอบ ให้ระบุตรงๆ ว่า "ข้อมูลที่มีไม่เพียงพอ"
-ระบุหมายเลขเอกสารอ้างอิง [1],[2],... ประกอบทุกข้อความที่มาจากเอกสาร"""
+ระบุหมายเลขเอกสารอ้างอิง [1],[2],... ประกอบทุกข้อความที่มาจากเอกสาร
+แต่ละคดีอาจมี "บทสรุปย่อของคดี" (หลักที่ศาลวินิจฉัยทั้งคดี) และ "ส่วนที่ค้นเจอ" (ตอนหนึ่งของคำพิพากษาฉบับเต็ม)
+ใช้บทสรุปย่อเพื่อเข้าใจว่าคดีนั้นเรื่องอะไรและศาลตัดสินว่าอย่างไร ใช้ส่วนที่ค้นเจอสำหรับรายละเอียดที่ผู้ใช้ถาม"""
 
 NO_CONTEXT_INSTRUCTIONS = """ข้อความนี้ไม่ต้องค้นคำพิพากษาเพิ่ม ให้ตอบจากบทสนทนาก่อนหน้า
 ห้ามแต่งเลขคดีหรือมาตรากฎหมายที่ไม่ปรากฏในบทสนทนา
@@ -229,6 +231,8 @@ def title_from(message):
 
 def passage_record(p):
     """What an assistant message stores per case: enough to rebuild the
-    context block later and to show/open the source."""
+    context block later and to show/open the source. `section` is the part
+    of the judgment the matched chunk is from; the server adds the case's
+    headnote as `short_text`."""
     return {"docid": p.get("docid"), "case_number": p["case_number"], "year": p["year"], "law": p.get("law", ""),
-            "text": p.get("text", ""), "score": round(float(p["score"]), 4)}
+            "text": p.get("text", ""), "section": p.get("section"), "score": round(float(p["score"]), 4)}

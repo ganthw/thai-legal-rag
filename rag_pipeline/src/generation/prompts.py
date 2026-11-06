@@ -23,14 +23,46 @@ GENERATION_SYSTEM_PROMPT = """คุณเป็นผู้ช่วยด้�
 ตอบเป็นภาษาไทย กระชับ ชัดเจน และระบุหมายเลขเอกสารอ้างอิง [1],[2],... ประกอบทุกข้อความที่มาจากเอกสาร"""
 
 
+HEADNOTE_CHARS = 1500  # ~90% of headnotes fit whole; the longest run to ~20k chars
+
+# Where a body chunk sits in the judgment (common/judgment_chunker.py STAGES).
+SECTION_LABELS = {
+    "facts": "คำฟ้องและคำให้การ",
+    "trial_court": "คำพิพากษาศาลชั้นต้น",
+    "appeal_court": "คำพิพากษาศาลอุทธรณ์",
+    "supreme_court": "คำวินิจฉัยของศาลฎีกา",
+    "verdict": "ผลคำพิพากษา",
+}
+
+
+def clip(text, limit):
+    """text cut to about `limit` chars at a space, marked with " …"."""
+    if len(text) <= limit:
+        return text
+    cut = text.rfind(" ", 0, limit)
+    return text[:cut if cut > limit // 2 else limit].rstrip() + " …"
+
+
 def format_context_block(passages):
-    """passages: list of dicts with case_number, year, law, text."""
+    """passages: list of dicts with case_number, year, law, text.
+
+    A passage that also carries `short_text` (the case's headnote, added by
+    the chat) is shown small-to-big: the headnote for what the whole case
+    decided, then the matched chunk labelled with the part of the judgment
+    it comes from. Without `short_text` the block is the matched text alone."""
     lines = []
     for i, p in enumerate(passages, 1):
         lines.append(f"[{i}] คำพิพากษาศาลฎีกาที่ {p['case_number']} ({p['year']})")
         if p.get("law"):
             lines.append(f"    กฎหมายที่เกี่ยวข้อง: {p['law']}")
-        lines.append(f"    {p['text']}")
+        headnote = " ".join(str(p.get("short_text") or "").split())
+        if not headnote:
+            lines.append(f"    {p['text']}")
+            continue
+        lines.append(f"    บทสรุปย่อของคดี: {clip(headnote, HEADNOTE_CHARS)}")
+        if p.get("section") != "headnote":  # a matched headnote chunk is law + short_text again
+            label = SECTION_LABELS.get(p.get("section"), "คำพิพากษาฉบับเต็ม")
+            lines.append(f"    ส่วนที่ค้นเจอ ({label}): {p['text']}")
     return "\n".join(lines)
 
 

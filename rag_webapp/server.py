@@ -790,6 +790,19 @@ class CaseStore:
 case_store = CaseStore()
 
 
+def with_headnote(record):
+    """A passage record plus its case's headnote as `short_text`, so the LLM
+    sees what the whole case decided next to the chunk that matched (a chunk
+    from deep in the judgment rarely says). "" when the case can't be read."""
+    try:
+        full = case_store.get(record["docid"]) if record.get("docid") else None
+    except Exception as e:  # noqa: BLE001 -- the matched chunk alone still works
+        print(f"[server] no headnote for {record.get('docid')}: {e}")
+        full = None
+    record["short_text"] = (full or {}).get("short_text", "")
+    return record
+
+
 def index_files():
     """Index/data files retrieval and the case viewer need -> exists?"""
     import config as cfg  # rag_pipeline/config.py
@@ -1337,7 +1350,7 @@ def chat_reply_events(chat_id, content, model, modules, filters, history, user_m
                 meta["sub_queries"] = queries
             found = chat_mod.retrieve(queries, modules, filters["top_k"] or chat_mod.DEFAULT_TOP_K,
                                       year_range_of(filters), retrieval_models)
-            passages = [chat_mod.passage_record(p) for p in found]
+            passages = [with_headnote(chat_mod.passage_record(p)) for p in found]
             meta["passages"] = passages
             meta["retrieved"] = display_sources(passages)
             meta["retrieval_elapsed_sec"] = round(time.time() - t1, 2)
@@ -1575,14 +1588,8 @@ def case_analyze(case_id: int, user=Depends(llm_quota), body=Depends(json_object
 def precedent_record(p):
     """A pooled search result as the analysis keeps it: the chat's passage
     fields, the search query that found it, and the case's headnote."""
-    record = chat_mod.passage_record(p)
+    record = with_headnote(chat_mod.passage_record(p))
     record["query"] = p.get("query", "")
-    try:
-        full = case_store.get(record["docid"]) if record["docid"] else None
-    except Exception as e:  # noqa: BLE001 -- the matched chunk alone still works
-        print(f"[case-analysis] no headnote for {record['docid']}: {e}")
-        full = None
-    record["short_text"] = (full or {}).get("short_text", "")
     return record
 
 
