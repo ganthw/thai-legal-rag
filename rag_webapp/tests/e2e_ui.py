@@ -152,7 +152,7 @@ def start_fake_backend():
         patch("server.index_files", lambda: {k: True for k in ("chunks", "docid_index", "chunk_embeddings",
                                                                "doc_sparse", "judgments_index")}),
         patch("server.case_store.get", fake_case),
-        patch("chat.retrieve", lambda queries, modules, top_k, year_range, models: passages(top_k)),
+        patch("chat.retrieve", lambda queries, modules, top_k, year_range, models, citations=(): passages(top_k)),
         patch("server.print", lambda *a, **k: None, create=True),  # quiet the access log
         patch("server.REGISTRATION_CLOSED", True),  # as on the public server
     ]
