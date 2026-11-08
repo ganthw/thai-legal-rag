@@ -16,8 +16,8 @@ Steps (each resumable; a finished step leaves a marker in _rebuild/):
   5. sparse   rebuild corpus.jsonl (build_corpus.py), then the doc-level sparse
               matrix, re-encoding only docs whose embed_text changed
 --swap moves the current embeddings/<dense dir>, doc_sparse dir and
-data/judgment_chunks.jsonl to *.bak-<date>, puts _rebuild's in place and drops
-the data/docid_index.json cache (rebuilt from index.csv on next use).
+data/judgment_chunks.jsonl to *.bak-<date>, puts _rebuild's in place and rebuilds
+the data/docid_index.json cache from index.csv (/api/health needs the file).
 """
 import datetime
 import hashlib
@@ -239,8 +239,9 @@ def swap():
         os.rename(cur, bak)
         os.rename(new, cur)
         print(f"{cur}: new in place, old -> {bak}")
-    if os.path.exists(config.DOCID_INDEX_PATH):
-        os.remove(config.DOCID_INDEX_PATH)
+    # Rebuild (not just delete) the docid cache: /api/health needs the file to exist.
+    from common.io_utils import build_docid_index
+    print(f"docid_index.json: {len(build_docid_index(force=True))} docids")
     print("Swapped. The rest of _rebuild/ (plan, encoded shards, old corpus) can be deleted once checked.")
 
 
