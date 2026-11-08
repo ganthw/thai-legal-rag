@@ -43,6 +43,16 @@ def clip(text, limit):
     return text[:cut if cut > limit // 2 else limit].rstrip() + " …"
 
 
+def _headnote_part_tail(p):
+    """Last 80 chars of a matched headnote chunk, without the law text the
+    first part starts with (the shown headnote is short_text only)."""
+    text = " ".join(str(p.get("text") or "").split())
+    law = " ".join(str(p.get("law") or "").split())
+    if law and text.startswith(law):
+        text = text[len(law):].strip()
+    return text[-80:]
+
+
 def format_context_block(passages):
     """passages: list of dicts with case_number, year, law, text.
 
@@ -59,10 +69,15 @@ def format_context_block(passages):
         if not headnote:
             lines.append(f"    {p['text']}")
             continue
-        lines.append(f"    บทสรุปย่อของคดี: {clip(headnote, HEADNOTE_CHARS)}")
-        if p.get("section") != "headnote":  # a matched headnote chunk is law + short_text again
+        shown = clip(headnote, HEADNOTE_CHARS)
+        lines.append(f"    บทสรุปย่อของคดี: {shown}")
+        if p.get("section") != "headnote":
             label = SECTION_LABELS.get(p.get("section"), "คำพิพากษาฉบับเต็ม")
             lines.append(f"    ส่วนที่ค้นเจอ ({label}): {p['text']}")
+        elif _headnote_part_tail(p) not in shown:
+            # A matched headnote part is the headnote again - unless it is a
+            # part of a long headnote past the clip, which the LLM must see.
+            lines.append(f"    ส่วนที่ค้นเจอ (บทสรุปย่อ ช่วงท้าย): {p['text']}")
     return "\n".join(lines)
 
 

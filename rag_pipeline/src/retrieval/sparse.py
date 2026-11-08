@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))  # src, for re
 from retrieval.year_filter import year_mask  # noqa: E402
 
 QUERY_MAX_TOKENS = 512
-DOC_MAX_TOKENS = 1024
+DOC_MAX_TOKENS = 8192  # bge-m3's limit; the longest doc text (law + whole headnote) is ~5,800 tokens
 
 
 def doc_sparse_dir(model_key=config.DENSE_MODEL_KEY):

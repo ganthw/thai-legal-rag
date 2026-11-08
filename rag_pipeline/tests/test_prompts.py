@@ -36,6 +36,12 @@ class ContextBlockTests(unittest.TestCase):
         block = format_context_block([passage(short_text="หลัก", section="headnote", text="ป.พ.พ. ม. 1382 หลัก")])
         self.assertEqual(block.splitlines()[2:], ["    บทสรุปย่อของคดี: หลัก"])
 
+    def test_headnote_part_past_the_clip_is_shown(self):
+        tail = "ส่วนท้ายของบทสรุปย่อที่ยาวมาก"
+        block = format_context_block([passage(short_text="คำ " * HEADNOTE_CHARS + tail,
+                                              section="headnote", text="คำ คำ " + tail)])
+        self.assertEqual(block.splitlines()[-1], f"    ส่วนที่ค้นเจอ (บทสรุปย่อ ช่วงท้าย): คำ คำ {tail}")
+
     def test_unknown_section_gets_a_generic_label(self):
         block = format_context_block([passage(short_text="หลัก")])
         self.assertIn("ส่วนที่ค้นเจอ (คำพิพากษาฉบับเต็ม): ส่วนที่ตรง", block)

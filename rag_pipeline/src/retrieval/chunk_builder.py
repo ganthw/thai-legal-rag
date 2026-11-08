@@ -5,8 +5,12 @@ judgments_json/judgments.jsonl (one record per line, so no per-docid file
 lookup - which is also what the old docid->file bug came from).
 
 Each doc contributes:
-  - one chunk_type="headnote" chunk = law + short_text (embedding_index's
-    embed_text convention), skipped if the doc has neither.
+  - chunk_type="headnote" chunk(s) = law + short_text, skipped if the doc has
+    neither. A headnote longer than HEADNOTE_CAP (12,030 docs, ~10.6%) is split
+    into several headnote chunks at spaces, each overlapping the previous one
+    by ~HEADNOTE_OVERLAP chars, so its tail is searchable too (it used to be cut
+    at 1500). The first keeps chunk_id "<docid>_0"; the rest are "<docid>_0_<k>"
+    (k = 2, 3, ...) with chunk_index 0, so body chunk ids don't move.
   - N chunk_type="body" chunks from long_text via
     common.judgment_chunker.chunk_judgment: split at procedural sections
     (facts / trial_court / appeal_court / supreme_court / verdict), packed
@@ -34,7 +38,8 @@ import config  # noqa: E402
 from common.io_utils import iter_judgments  # noqa: E402
 from common.judgment_chunker import chunk_judgment  # noqa: E402
 
-HEADNOTE_CAP = 1500   # same cap as embedding_index/src/build_corpus.py's embed_text
+HEADNOTE_CAP = 1500      # chars per headnote chunk (~450 tokens; the longest headnote is ~5,800 tokens)
+HEADNOTE_OVERLAP = 200   # chars a continuation part repeats, so a sentence cut at a part's end is whole in the next
 
 LAW_AREA_RE = re.compile(r"^(.*?)\s*มาตรา")
 
@@ -44,6 +49,24 @@ def law_area_of(law_text):
         return ""
     m = LAW_AREA_RE.match(law_text.strip())
     return m.group(1).strip() if m else ""
+
+
+def split_headnote(text, cap=HEADNOTE_CAP, overlap=HEADNOTE_OVERLAP):
+    """[(start, end)] spans covering text: each at most `cap` chars, ending at
+    a space when there is one in the second half of the span, and each part
+    after the first starting at a space ~`overlap` chars before the previous end."""
+    spans, start = [], 0
+    while True:
+        end = min(start + cap, len(text))
+        if end < len(text):
+            cut = text.rfind(" ", start + cap // 2, end)
+            if cut != -1:
+                end = cut
+        spans.append((start, end))
+        if end >= len(text):
+            return spans
+        nxt = text.find(" ", max(end - overlap, start + 1), end)  # first space in the overlap window
+        start = nxt + 1 if nxt != -1 else max(end - overlap, start + 1)
 
 
 def build_doc_chunks(record):
@@ -60,13 +83,17 @@ def build_doc_chunks(record):
     chunks = []
     common = {"docid": docid, "case_number": case_number, "year": year, "law": law}
 
-    headnote = " ".join(p for p in (law, short_text) if p)[:HEADNOTE_CAP]
+    headnote = " ".join(p for p in (law, short_text) if p)
     if headnote:
-        chunks.append({
-            "chunk_id": f"{docid}_0", "chunk_index": 0, "chunk_type": "headnote",
-            "section": "headnote", "text": headnote, "embed_text": header + " " + headnote,
-            "char_start": None, "char_end": None, **common,
-        })
+        spans = split_headnote(headnote)
+        for k, (a, b) in enumerate(spans, 1):
+            text = headnote[a:b].strip()
+            chunks.append({
+                "chunk_id": f"{docid}_0" if k == 1 else f"{docid}_0_{k}", "chunk_index": 0,
+                "chunk_type": "headnote", "section": "headnote", "part": k, "n_parts": len(spans),
+                "text": text, "embed_text": header + " " + text,
+                "char_start": a, "char_end": b, **common,
+            })
 
     for i, c in enumerate(chunk_judgment(long_text, config.CHUNK_CHAR_TARGET,
                                          config.CHUNK_CHAR_OVERLAP,

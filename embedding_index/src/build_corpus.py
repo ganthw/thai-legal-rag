@@ -34,7 +34,7 @@ SRC_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "judgments_json",
 OUT_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "corpus.jsonl")
 
 LONG_TEXT_CAP = 2000       # keep a preview only, embeddings use short_text primarily
-EMBED_TEXT_CAP = 1500      # cap what actually gets embedded (tokenizer will also truncate)
+EMBED_TEXT_CAP = 1500      # cap on the long_text fallback only (docs with no law/short_text)
 
 
 def clean(s):
@@ -43,8 +43,10 @@ def clean(s):
 
 def build_embed_text(case_number, law, short_text, long_text):
     """Prefer law + short_text (headnote) since it's a concise, information-dense
-    summary of the legal principle. Fall back to a slice of long_text when no
-    headnote exists (mostly very old cases)."""
+    summary of the legal principle - whole: it was cut at 1500 chars until
+    2026-11, which left the tail of 12k long headnotes unsearchable by the
+    sparse side (the longest is ~5,800 tokens, inside sparse.DOC_MAX_TOKENS).
+    Fall back to a slice of long_text when no headnote exists (mostly very old cases)."""
     parts = []
     if law:
         parts.append(law)
@@ -52,8 +54,7 @@ def build_embed_text(case_number, law, short_text, long_text):
         parts.append(short_text)
     if not parts and long_text:
         parts.append(long_text[:EMBED_TEXT_CAP])
-    text = " ".join(parts).strip()
-    return text[:EMBED_TEXT_CAP]
+    return " ".join(parts).strip()
 
 
 def main():

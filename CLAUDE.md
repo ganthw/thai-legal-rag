@@ -4,7 +4,7 @@
 + โฟลเดอร์ `deploy/` สำหรับเอาขึ้นเซิร์ฟเวอร์ — **LIVE ที่ https://<server-ip-dashed>.sslip.io** (Hetzner + RunPod)
 
 ```
-judgments_json/      dataset ดิบ 113,842 คดี (ไม่อยู่ใน git, ห้ามแก้/ลบ)
+judgments_json/      dataset ดิบ 113,882 คดี (ไม่อยู่ใน git, ห้ามแก้มือ/ลบ — อัปเดตด้วย sync_judgments.py เท่านั้น)
       ▼
 embedding_index/     corpus.jsonl + models_config.py (registry โมเดล embedding)
       ▼  ../embedding_index (read-only)
@@ -34,14 +34,21 @@ deploy/              deploy.sh (release folders), smoke.py, config เซิร�
 
 ## `judgments_json/` — dataset ดิบ (จำเป็น, ห้ามลบ)
 
-- 113,842 records, layout `<ปี>/<เลขคดี>-<ปี>[-<docid>].json` + `index.csv` (docid,year,case_number,file — map docid→ไฟล์
+- 113,882 records (ซิงก์กับเว็บศาล 2026-11-07), layout `<ปี>/<เลขคดี>-<ปี>[-<docid>].json` + `index.csv` (docid,year,case_number,file — map docid→ไฟล์
   ด้วยไฟล์นี้เสมอ เพราะเลขคดีซ้ำกันได้) + `judgments.jsonl` (ทุก record ในไฟล์เดียว)
 - field: `docid`, `year`, `case_number`, `sections.law` (มาตรา), `sections.short_text` (headnote), `sections.long_text` (คำพิพากษาเต็ม)
+- **ที่มา**: `Desktop/deka_downloader` (mirror ของ deka.supremecourt.or.th) — `judgments_json` = `deka_json/deka_judgments`
+  ลบคดีที่ `check_quality.py` ติดธง (เนื้อหาว่าง/สั้น/โครงไม่มาตรฐาน — ปีเก่า 2464–2483 ส่วนใหญ่, ตั้งใจตัด) และปีเพี้ยน
+- อัปเดต: ใน deka_downloader `scan_site.py` → `diff_scan.py` → `apply_scan.py --apply` → `find_missing_judgments.py` →
+  `download_missing_judgments.py` → `check_quality.py` (ใหม่ทั้งชุด) → ที่นี่ `python embedding_index/src/sync_judgments.py
+  --deka ../deka_downloader` (สร้าง `judgments_json_staging/` + diff ไม่แตะของจริง) → สลับโฟลเดอร์ → rebuild index
+  ด้วย `rag_pipeline/src/retrieval/update_index.py` (incremental, encode เฉพาะที่เปลี่ยน, resumable; แล้ว `--swap`)
+  (`rag_pipeline/data/docid_index.json` เป็น cache ไม่สร้างใหม่เอง — ลบหรือ `build_docid_index(force=True)`)
 - ปี พ.ศ. ~2464–2569; 1,165 ไฟล์เป็น placeholder เปล่า (ปี 0) ถูก drop ตอนสร้าง corpus; UTF-8 ทุกไฟล์
 
 ## `embedding_index/` — corpus
 
-`data/corpus.jsonl` (embed_text = law + short_text, ไม่อยู่ใน git) จาก `src/build_corpus.py`; `src/models_config.py` = registry
+`data/corpus.jsonl` (embed_text = law + short_text เต็ม ไม่ตัด, ไม่อยู่ใน git) จาก `src/build_corpus.py`; `src/models_config.py` = registry
 ของโมเดล embedding (hf_name, query prefix) — dense retriever หลัก `bge-m3-nitibench` (`rag_pipeline/config.DENSE_MODEL_KEY`)
 
 ## `rag_pipeline/` — RAG pipeline กลาง
@@ -57,10 +64,12 @@ src/retrieval/               dense, chunk_dense, sparse, hybrid_fusion, rerank, 
                              law_citations.py = อ่านมาตราจากคำถาม/ฟิลด์ law → เติมคดีที่อ้างมาตรานั้นเข้ากองก่อน rerank
                              case_numbers.py = เลขคดีในคำถาม ("ฎีกาที่ 52/2567") → หาตรงตัว (ค้นแบบความหมายหาเลขคดีไม่เจอ)
                              สคริปต์ build: chunk_builder, build_chunk_embeddings, merge_chunk_embeddings, build_doc_sparse
+                             (build เต็ม); update_index.py = rebuild แบบ incremental หลังข้อมูลเปลี่ยน (ใช้ตัวนี้)
+                             headnote ยาว >1500 ตัวอักษร → แบ่งเป็นหลายส่วนซ้อนกัน id `<docid>_0_<k>`; dense ยุบเหลือ 1 ผล/คดี
 src/generation/              generate_answer.py, prompts.py, case_analysis.py (เทียบสำนวนกับฎีกา ข้างล่าง)
 worker/                      RunPod worker ตัวเดียว: query encoder (dense+sparse) + reranker + LLM (vLLM) — ดู deploy/runpod.md
-tests/                       71 tests (client RunPod, OCR, case_analysis, context block, มาตรา, เลขคดี)
-data/                        judgment_chunks.jsonl (535,398 chunks ตัดตามโครงสร้างคำพิพากษา), docid_index.json — ไม่อยู่ใน git
+tests/                       72 tests (client RunPod, OCR, case_analysis, context block, มาตรา, เลขคดี)
+data/                        judgment_chunks.jsonl (550,704 chunks ตัดตามโครงสร้างคำพิพากษา), docid_index.json — ไม่อยู่ใน git
 embeddings/                  judgment_chunks_bge-m3-nitibench/ (~5.4GB), doc_sparse_bge-m3-nitibench/doc_sparse.npz (ฝั่ง lexical)
 ```
 
