@@ -389,6 +389,29 @@ def _hit(docid, score):
     return {"docid": docid, "case_number": f"{docid}/2560", "year": 2560, "law": "", "text": "t", "score": score}
 
 
+class DropRepeatsTests(unittest.TestCase):
+    def test_same_number_and_headnote_is_a_repeat(self):
+        cands = [dict(_hit(d, s), case_number=n) for d, s, n in
+                 (("1", .9, "5/2500"), ("2", .8, "5/2500"), ("3", .7, "5/2500"), ("4", .6, "6/2500"))]
+        headnote = "ผู้เสียหายมอบอำนาจให้ฟ้องคดีแทนได้ แม้หนังสือมอบอำนาจจะมิได้ระบุชื่อจำเลยไว้ก็ตาม"
+        records = {"1": {"short_text": headnote},
+                   "2": {"short_text": headnote.replace(" ", "  ").replace("ระบุ", "ระบุุ")},  # typed twice
+                   "3": {"short_text": "ศาลอุทธรณ์พิพากษาเกินคำขอไม่ได้"},  # same judgment, other holding
+                   "4": {"short_text": headnote}}                            # other case, same words
+        self.assertEqual([c["docid"] for c in chat_mod.drop_repeats(cands, records.get, 5)], ["1", "3", "4"])
+        self.assertEqual([c["docid"] for c in chat_mod.drop_repeats(cands, records.get, 2)], ["1", "3"])
+
+    def test_no_headnote_compares_full_text_and_unreadable_records_stay(self):
+        cands = [dict(_hit(d, 1 - int(d) / 10), case_number="5/2500") for d in "1234"]
+        records = {"1": {"short_text": "", "long_text": "เต็ม"}, "2": {"long_text": "เต็ม"}}
+
+        def record_of(docid):
+            if docid == "4":
+                raise OSError("unreadable")
+            return records.get(docid)
+        self.assertEqual([c["docid"] for c in chat_mod.drop_repeats(cands, record_of, 5)], ["1", "3", "4"])
+
+
 class ChatRetrieveTests(unittest.TestCase):
     """chat.retrieve() turns module switches into the right retrieval calls;
     rag_pipeline's modules are faked in sys.modules (nothing heavy loads)."""
@@ -565,6 +588,25 @@ class ChatApiTests(FreshStoreTestCase):
 
     @patch("server.ollama_open_stream")
     @patch("server.ollama_generate_json")
+    @patch("chat.retrieve")
+    @patch.object(server.case_store, "get")
+    def test_repeated_record_is_dropped_and_replaced(self, case_get, retrieve, gen_json, open_stream):
+        # 21 and 22: the same judgment stored twice (same number, same headnote)
+        records = {"21": {"short_text": "หลักเดียวกัน"}, "22": {"short_text": " หลักเดียวกัน\n"},
+                   "23": {"short_text": "อีกหลัก"}}
+        case_get.side_effect = records.get
+        gen_json.return_value = {"need_retrieval": True, "query": "q", "reason": ""}
+        retrieve.return_value = [dict(_hit(d, s), case_number="780/2502") for d, s in
+                                 (("21", 0.9), ("22", 0.85), ("23", 0.8))] + [_hit("24", 0.7)]
+        open_stream.return_value = (ollama_ndjson({"done": True}), 0)
+        chat = self._chat()
+        self._send(chat["id"], "q", modules={"decompose": False}, filters={"top_k": 3})
+        self.assertEqual(retrieve.call_args.args[2], 3 + chat_mod.REPEAT_SLACK)
+        passages = self.store.get_chat(self.alice["id"], chat["id"])["messages"][-1]["meta"]["passages"]
+        self.assertEqual([p["docid"] for p in passages], ["21", "23", "24"])
+
+    @patch("server.ollama_open_stream")
+    @patch("server.ollama_generate_json")
     @patch("chat.retrieve", return_value=[])
     def test_search_turn_passes_cited_sections(self, retrieve, gen_json, open_stream):
         gen_json.return_value = {"need_retrieval": True, "query": "หลอกขายของออนไลน์", "reason": ""}
@@ -627,7 +669,7 @@ class ChatApiTests(FreshStoreTestCase):
         self.assertEqual(events[1]["query"], "ครอบครองปรปักษ์ใช้เวลากี่ปี")
         self.assertEqual(events[2]["sub_queries"], ["ระยะเวลาครอบครองปรปักษ์", "เจตนาเป็นเจ้าของ"])
         queries, modules, top_k, year_range, _models = retrieve.call_args.args
-        self.assertEqual((queries, top_k, year_range), (["ระยะเวลาครอบครองปรปักษ์", "เจตนาเป็นเจ้าของ"], 2, (2550, None)))
+        self.assertEqual((queries, top_k, year_range), (["ระยะเวลาครอบครองปรปักษ์", "เจตนาเป็นเจ้าของ"], 2 + chat_mod.REPEAT_SLACK, (2550, None)))
         self.assertTrue(modules["rerank"])
         self.assertIn("[1] คำพิพากษาศาลฎีกาที่ 11/2560", open_stream.call_args.args[1])
 

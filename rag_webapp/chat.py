@@ -31,6 +31,9 @@ DEFAULT_MODULES = {"router": True, "decompose": True, "hybrid": True, "rerank": 
 DEFAULT_TOP_K = 5
 SINGLE_QUERY_RERANK_POOL = 40   # Advanced RAG's pool
 MULTI_QUERY_RERANK_POOL = 20    # Modular RAG's per-sub-query pool (server.MODULAR_RERANK_POOL)
+REPEAT_SLACK = 5                # extra results fetched so dropped repeats can be replaced (drop_repeats)
+REPEAT_SIMILARITY = 0.9         # headnotes this alike (same case number) = one judgment stored twice
+REPEAT_COMPARE_CHARS = 1500     # of each headnote, whitespace removed
 HISTORY_TURNS = 6               # messages of conversation shown to the router / generator
 HISTORY_CHARS = 1500            # per message, so one long answer can't flood the prompt
 NEW_CHAT_TITLE = "แชทใหม่"
@@ -273,6 +276,37 @@ def retrieve(queries, modules, top_k, year_range, models, citations=()):
             if c["docid"] not in pooled or c["score"] > pooled[c["docid"]]["score"]:
                 pooled[c["docid"]] = {**c, "query": q}
     return sorted(pooled.values(), key=lambda c: -c["score"])[:top_k]
+
+
+def drop_repeats(cands, record_of, k):
+    """The first k of `cands` (best first), skipping a record that repeats
+    one already kept: the corpus holds many judgments twice under different
+    docids -- same case number, headnote typed twice (spacing, a typo, "ป.อ."
+    vs "ประมวลกฎหมายอาญา") -- which showed up as two of the five sources.
+    A repeat = same case number and headnotes (full text when there is none)
+    at least REPEAT_SIMILARITY alike, ignoring whitespace; records of one
+    judgment with different headnotes are different holdings and all stay.
+    record_of(docid) -> the judgments_json record (case_store.get) or None;
+    a record that can't be read is never treated as a repeat."""
+    from difflib import SequenceMatcher
+
+    kept, bodies = [], []  # bodies: (case_number, headnote) of each kept result
+    for c in cands:
+        try:
+            record = (record_of(c["docid"]) if c.get("docid") else None) or {}
+        except Exception:  # noqa: BLE001 -- unreadable record: keep the result, it just can't be matched
+            record = {}
+        body = "".join((record.get("short_text") or record.get("long_text") or "").split())[:REPEAT_COMPARE_CHARS]
+        number = c.get("case_number")
+        if body and any(n == number and SequenceMatcher(None, b, body, autojunk=False).ratio() >= REPEAT_SIMILARITY
+                        for n, b in bodies):
+            continue
+        if body:
+            bodies.append((number, body))
+        kept.append(c)
+        if len(kept) == k:
+            break
+    return kept
 
 
 def latest_passages(history):

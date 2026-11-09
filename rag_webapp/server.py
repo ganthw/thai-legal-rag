@@ -1366,14 +1366,15 @@ def chat_reply_events(chat_id, content, model, modules, filters, history, user_m
                 if searched != queries:
                     meta["search_queries"] = queries = searched
             top_k = filters["top_k"] or chat_mod.DEFAULT_TOP_K
-            found = chat_mod.retrieve(queries, modules, top_k, year_range_of(filters), retrieval_models,
-                                      citations=citations)
+            found = chat_mod.retrieve(queries, modules, top_k + chat_mod.REPEAT_SLACK, year_range_of(filters),
+                                      retrieval_models, citations=citations)
             if numbers:
                 named, missing = chat_mod.named_cases(numbers, queries[0], retrieval_models)
                 if missing:
                     meta["missing_cases"] = missing
                 named_ids = {c["docid"] for c in named}
-                found = (named + [c for c in found if c["docid"] not in named_ids])[:top_k]
+                found = named + [c for c in found if c["docid"] not in named_ids]
+            found = chat_mod.drop_repeats(found, case_store.get, top_k)
             passages = [with_headnote(chat_mod.passage_record(p)) for p in found]
             meta["passages"] = passages
             meta["retrieved"] = display_sources(passages)

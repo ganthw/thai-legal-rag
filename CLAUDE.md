@@ -86,7 +86,8 @@ sparse ชนะ BM25 (Hit@5 .56→.58, Hit@20 .64→.73); โมเดลให
 server.py        FastAPI (uvicorn ใน main()); route เป็น def ธรรมดา (thread pool); error ทุกตัวเป็น JSON {"error"}; ปิด /docs
 chat.py          แชท: LLM router ตัดสินว่าต้องค้นไหม + เขียนคำค้นใหม่; โมดูล router/decompose/hybrid/rerank;
                  LLM ได้บทสรุปย่อของคดีคู่กับ chunk ที่ค้นเจอ; มาตราที่ผู้ใช้ระบุ = เติมผู้สมัครก่อน rerank (ไม่กรอง/ไม่ดันคะแนน);
-                 เลขคดีที่ระบุ = ขึ้นอันดับแรกเสมอ (ไม่มีในฐานข้อมูล → บอก LLM ให้แจ้งตามจริง)
+                 เลขคดีที่ระบุ = ขึ้นอันดับแรกเสมอ (ไม่มีในฐานข้อมูล → บอก LLM ให้แจ้งตามจริง);
+                 record ซ้ำ (เลขคดีเดียวกัน + headnote คล้ายกัน ≥90% — ในฐานมี ~32k คู่) ตัดเหลือตัวเดียว (`drop_repeats`)
 cases.py         สำนวน: ตรวจชนิดไฟล์จากเนื้อไฟล์, อ่าน PDF/DOCX/TXT, สแกน → OCR, chunk + embed เบื้องหลัง,
                  **ลบไฟล์ต้นฉบับทันทีหลังอ่าน** เก็บแค่ข้อความ/chunk/vector
 db.py            SQLite data/app.db: users (PBKDF2), sessions, compare_runs, chats, chat_messages, llm_usage,
