@@ -7,6 +7,8 @@ batches of ~MAP_CHARS, the LLM notes each batch's facts, claims, issues and
 cited sections (map), and one more call merges the notes into a summary --
 case type, the facts as prose, the disputed issues phrased as search
 queries, the sections (reduce). A case that fits one batch skips the map.
+A case longer than MAX_BATCHES is read from its start and its end,
+skipping the middle (a report's conclusion is at its end).
 The issues (plus the facts) are then searched in the judgments index, and
 the comparison is written in two calls, as one call's output cap (2048
 tokens on the worker) is too little for all of it in Thai: each precedent
@@ -25,11 +27,12 @@ this module stays testable without one.
 from concurrent.futures import ThreadPoolExecutor
 
 MAP_CHARS = 6000        # per map call; ~2.5k tokens of Thai, well inside the 16k Ollama / 32k vLLM context
-MAX_BATCHES = 16        # ~96k chars read; a longer case is summarized from its first part (reported as truncated)
-NOTE_CHARS = 1500       # per map note fed to the reduce call
-MAP_WORKERS = 4         # vLLM batches parallel calls; Ollama just queues them
-MAP_MAX_TOKENS = 1500     # 700 cut the JSON off mid-string on a 6,000-char batch of Thai
-SUMMARY_MAX_TOKENS = 1500
+MAX_BATCHES = 24        # ~144k chars read; a longer case keeps its start and end, skipping the middle (reported as truncated)
+TAIL_SHARE = 1 / 3      # of MAX_BATCHES, taken from the end of a case that is too long
+NOTE_CHARS = 1500       # per map note fed to the reduce call: 24 notes ~ 19k tokens, inside the 32k vLLM context
+MAP_WORKERS = 8         # the worker takes 8 jobs at once (vLLM batches them: 8 map calls ~ 55 s); Ollama just queues them
+MAP_MAX_TOKENS = 2048     # the worker's cap; 1500 still cut ~1 in 8 notes of dense judgment text off mid-JSON
+SUMMARY_MAX_TOKENS = 2048
 COMPARE_MAX_TOKENS = 2048  # per comparison call: the worker's cap (worker/llm.py MAX_NEW_TOKENS)
 MAX_ISSUE_QUERIES = 4   # + one query from the facts = at most 5 searches
 FACTS_QUERY_CHARS = 500
@@ -44,6 +47,7 @@ MAP_PROMPT = """คุณเป็นผู้ช่วยนักกฎหม�
 - claims: สิ่งที่คู่ความกล่าวอ้าง ขอให้ศาลบังคับ หรือต่อสู้
 - issues: ประเด็นข้อกฎหมายหรือข้อเท็จจริงที่โต้แย้งกัน
 - laws: ตัวบทกฎหมายที่อ้างถึง เช่น "ป.พ.พ. มาตรา 574" (ข้อของสัญญาไม่ใช่มาตรา ให้จดไว้ใน facts)
+ถ้าช่วงนี้มีข้อสรุป ผลการพิจารณา หรือความเห็นของผู้พิจารณา ให้จดไว้ใน facts ด้วย
 
 เอกสาร:
 {text}
@@ -55,12 +59,12 @@ SUMMARY_PROMPT = """คุณเป็นผู้ช่วยนักกฎห
 ใช้เฉพาะข้อมูลที่ปรากฏ ห้ามเดาหรือเติมข้อเท็จจริงใหม่
 
 - case_type: ประเภทคดี เช่น "แพ่ง - ผิดสัญญาเช่าซื้อ" หรือ "อาญา - ลักทรัพย์"
-- facts: ข้อเท็จจริงของคดีเป็นร้อยแก้ว 3-8 ประโยค
+- facts: ข้อเท็จจริงของคดีเป็นร้อยแก้ว 3-8 ประโยค รวมข้อสรุป ผลการพิจารณา หรือคำวินิจฉัยท้ายสำนวน (ถ้ามี)
 - issues: ประเด็นที่ต้องวินิจฉัย ไม่เกิน {max_issues} ประเด็น แต่ละประเด็นเขียนเป็นประโยคที่สมบูรณ์ในตัวเอง
   ใส่ข้อเท็จจริงสำคัญที่เกี่ยวกับประเด็นนั้น และใช้ถ้อยคำทางกฎหมาย เพื่อใช้เป็นคำค้นได้ทันที
   ห้ามใส่ชื่อบุคคล ชื่อบริษัท เลขคดี วันที่ หรือเลขข้อสัญญา ให้ใช้คำว่า โจทก์ จำเลย ผู้เช่าซื้อ ผู้ค้ำประกัน ฯลฯ
   และบรรยายเนื้อหาของข้อสัญญาแทนเลขข้อ ให้ครอบคลุมทุกเรื่องที่คู่ความโต้แย้งกัน
-- laws: ตัวบทกฎหมายที่อ้างถึงในสำนวน เช่น "ป.พ.พ. มาตรา 574" (ข้อของสัญญาไม่ใช่มาตรา ห้ามใส่ในช่องนี้)
+- laws: ตัวบทกฎหมายที่อ้างถึงในสำนวน ไม่เกิน 8 รายการที่สำคัญที่สุด เช่น "ป.พ.พ. มาตรา 574" (ข้อของสัญญาไม่ใช่มาตรา ห้ามใส่ในช่องนี้)
 
 {material}
 
@@ -101,7 +105,10 @@ OUTLOOK_TASK = """การเปรียบเทียบรายฎีก�
 def batches(chunks, map_chars=MAP_CHARS, max_batches=MAX_BATCHES):
     """chunks: the case's chunks in reading order ({filename, page, text}).
     Packs them into texts of ~map_chars, each chunk headed by where it is
-    from. Returns ([text], truncated) -- truncated when chunks were left out."""
+    from. Returns ([text], truncated) -- truncated when batches were left out.
+    A case longer than max_batches keeps its beginning and its END and skips
+    the middle: a report's conclusion (the committee's findings, the
+    judgment asked for) sits at the end, so reading only the start lost it."""
     out, cur = [], []
     size = 0
     for c in chunks:
@@ -110,15 +117,17 @@ def batches(chunks, map_chars=MAP_CHARS, max_batches=MAX_BATCHES):
             where += f" หน้า {c['page']}"
         piece = f"[{where}]\n{c['text']}" if where else c["text"]
         if cur and size + len(piece) > map_chars:
-            if len(out) + 1 == max_batches:
-                return out + ["\n\n".join(cur)], True
             out.append("\n\n".join(cur))
             cur, size = [], 0
         cur.append(piece)
         size += len(piece) + 2
     if cur:
         out.append("\n\n".join(cur))
-    return out, False
+    if len(out) <= max_batches:
+        return out, False
+    tail = max(1, round(max_batches * TAIL_SHARE))
+    head = max_batches - tail
+    return out[:head] + out[-tail:], True
 
 
 def _strings(value, limit=None):

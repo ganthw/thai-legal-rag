@@ -73,7 +73,7 @@ data/                        judgment_chunks.jsonl (550,704 chunks ตัดต�
 embeddings/                  judgment_chunks_bge-m3-nitibench/ (~5.4GB), doc_sparse_bge-m3-nitibench/doc_sparse.npz (ฝั่ง lexical)
 ```
 
-`case_analysis.py`: สรุปสำนวนแบบ map-reduce (ช่วงละ ~6,000 ตัวอักษร, map ขนาน 4, ยาวเกิน 16 ช่วงอ่านแค่ส่วนต้น) → ประเด็น ≤4
+`case_analysis.py`: สรุปสำนวนแบบ map-reduce (ช่วงละ ~6,000 ตัวอักษร, map ขนาน 8, ยาวเกิน 24 ช่วงอ่านส่วนต้น 16 + ส่วนท้าย 8 ข้ามช่วงกลาง เพราะข้อสรุปของสำนวนอยู่ท้าย) → ประเด็น ≤4
 + ข้อเท็จจริงเป็นคำค้น → interleave ผลค้นทีละประเด็น (คะแนน rerank ~1.0 เท่ากันหมด ไม่งั้นประเด็นเดียวกินทุกที่) → เขียนเทียบ 2 call
 (รายฎีกา แล้วแนวโน้ม + ข้อเท็จจริงที่ควรตรวจ) เพราะ worker จำกัด 2048 token/call
 

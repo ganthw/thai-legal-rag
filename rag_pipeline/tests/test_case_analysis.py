@@ -54,10 +54,11 @@ class BatchesTests(unittest.TestCase):
         self.assertIn("[คำฟ้อง.pdf หน้า 2]", texts[0])
         self.assertTrue(texts[1].startswith("[พยาน.pdf]\n"))
 
-    def test_too_long_a_case_is_cut_and_says_so(self):
-        texts, truncated = ca.batches([chunk("ก" * 100) for _ in range(10)], map_chars=150, max_batches=3)
+    def test_too_long_a_case_keeps_its_start_and_end_and_says_so(self):
+        letters = "กขคงจฉชซฌญ"
+        texts, truncated = ca.batches([chunk(x * 100) for x in letters], map_chars=150, max_batches=3)
         self.assertTrue(truncated)
-        self.assertEqual(len(texts), 3)
+        self.assertEqual([t[-1] for t in texts], ["ก", "ข", "ญ"])  # the conclusion at the end is read
 
     def test_exactly_max_batches_is_not_truncated(self):
         texts, truncated = ca.batches([chunk("ก" * 100) for _ in range(3)], map_chars=150, max_batches=3)
