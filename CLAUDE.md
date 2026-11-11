@@ -91,19 +91,27 @@ chat.py          แชท: LLM router ตัดสินว่าต้อง�
 cases.py         สำนวน: ตรวจชนิดไฟล์จากเนื้อไฟล์, อ่าน PDF/DOCX/TXT, สแกน → OCR, chunk + embed เบื้องหลัง,
                  **ลบไฟล์ต้นฉบับทันทีหลังอ่าน** เก็บแค่ข้อความ/chunk/vector
 db.py            SQLite data/app.db: users (PBKDF2), sessions, compare_runs, chats, chat_messages, llm_usage,
-                 cases, case_documents, case_chunks, case_analyses — schema versioning ดูข้อควรรู้ข้างบน
+                 cases, case_documents, case_chunks, case_analyses, account_flags (admin + ยินยอมวิจัย),
+                 compare_ratings (คะแนนวิจัย) — schema versioning ดูข้อควรรู้ข้างบน
 index.html       หน้าล็อกอิน + 3 โหมด: เทียบ RAG / แชท / สำนวนคดี
+admin.html       รายงานผลวิจัย `/admin` (เฉพาะ admin; static/js/admin.js, สถิติใน research_stats.py — stdlib, ไม่มี scipy)
 static/js/       ES modules (main.js เป็นทางเข้า; i18n.js = classic script ข้อความ TH/EN)
 static/app.css   CSS ที่ build แล้ว (commit ไว้) — ซอร์สใน frontend/ (Tailwind 3.4.17): แก้แล้ว `npm run build` ในโฟลเดอร์นั้น
-manage_users.py  สร้าง/เปลี่ยนรหัสบัญชี; backup_db.py (backup รายวัน); runpod_watchdog.py (ปลุก worker ที่ค้าง)
+manage_users.py  สร้าง/เปลี่ยนรหัสบัญชี, `admin <ชื่อ> [--off]`; backup_db.py (backup รายวัน); runpod_watchdog.py (ปลุก worker ที่ค้าง)
 requirements.txt / requirements-server.txt   dev / ที่เซิร์ฟเวอร์ติดตั้ง (pin ทุกตัว)
-tests/           unit tests 200 ตัว (~6 วิ, TestClient + db ชั่วคราว, ไม่ใช้ GPU/LLM จริง) + e2e_ui.py (Playwright, รันแยก)
+tests/           unit tests 231 ตัว (~6 วิ, TestClient + db ชั่วคราว, ไม่ใช้ GPU/LLM จริง) + e2e_ui.py (Playwright, รันแยก)
 ```
 
 API หลัก: `/api/auth/*`, `/api/health` (public: db/index/llm/version), `/api/generate{,_naive,_advanced,_modular}`
 (การ์ด 4 ใบ, รับ `filters: {top_k 1-10, year_from, year_to}`, `"stream": true` = NDJSON), `/api/chats/*`, `/api/history/*`,
 `/api/case/<docid>` (คดีเต็ม), `/api/cases/*` (สำนวน: อัปโหลด, ค้น, `POST .../analyze` = เทียบฎีกาแบบ NDJSON) — ทุก /api ยกเว้น
 auth/health/models ต้องล็อกอิน; กด STOP = ปิด stream + ยกเลิกงาน RunPod + บันทึกคำตอบครึ่งเดียว; ทุก LLM call บันทึกลง `llm_usage`
+
+**คะแนนวิจัย** (หน้าเทียบ RAG, `static/js/rating.js`): ปุ่ม 0–5 ที่หัวการ์ด (แทน LIVE) → ครบ 4 การ์ด = บันทึกทันทีและล็อก
+(`POST /api/history/<id>/rating`, ครั้งเดียวต่อผลเทียบ, เฉพาะผลที่ทั้ง 4 การ์ดตอบสำเร็จ) — ก่อนให้คะแนนครั้งแรกต้องกดยินยอม
+(`POST /api/research/consent`); แก้ข้อความแจ้ง/เกณฑ์ (i18n.js `consent.*` / `rating.r0-5`) → ขยับ `RESEARCH_CONSENT_VERSION` /
+`RATING_RUBRIC_VERSION` ใน server.py; คะแนนเก็บสำเนาคำถาม+คำตอบเอง ลบประวัติแล้วไม่หาย — **ห้ามลบ/แก้ `compare_ratings` = ข้อมูลวิจัย**;
+`/api/admin/*` (ratings, ratings/<id>, export csv|json, usage) ต้องเป็น admin
 
 รัน local: `python server.py` → http://127.0.0.1:8000/ — ตั้งค่าทั้งหมดผ่าน env หรือ `.env` ที่ root (ตัวอย่างใน `.env.example`, env จริงชนะ)
 

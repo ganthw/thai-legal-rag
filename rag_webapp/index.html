@@ -96,6 +96,7 @@
 <button type="button" data-lang-choice="en" aria-pressed="false" lang="en" class="flex items-center justify-center gap-1 py-1.5 rounded font-label-caps text-label-caps text-on-surface-variant">English</button>
 </div>
 <div class="my-1 border-t border-outline-variant"></div>
+<a id="admin-link" href="/admin" role="menuitem" class="hidden w-full items-center gap-2 px-2 py-2 rounded-lg text-on-surface-variant hover:bg-secondary-container hover:text-on-surface font-label-caps text-label-caps"><span class="material-symbols-outlined" style="font-size:18px">monitoring</span><span data-i18n="settings.admin">รายงานผลวิจัย</span></a>
 <button id="logout-btn" type="button" role="menuitem" class="w-full flex items-center gap-2 px-2 py-2 rounded-lg text-on-surface-variant hover:bg-secondary-container hover:text-status-error font-label-caps text-label-caps"><span class="material-symbols-outlined" style="font-size:18px">logout</span><span data-i18n="logout">ออกจากระบบ</span></button>
 </div>
 </div>
@@ -143,21 +144,27 @@
 <button id="export-json" type="button" class="px-2 py-1 rounded border border-outline-variant bg-surface hover:border-primary hover:text-primary transition-colors">JSON</button>
 </div>
 </section>
+<!-- Research scoring of the run on screen (static/js/rating.js) -->
+<div id="rating-bar" class="hidden w-full max-w-5xl mx-auto items-start gap-3 px-4 py-3 rounded-xl border border-outline-variant bg-surface-container-low font-body-sm text-body-sm text-on-surface-variant">
+<span class="material-symbols-outlined text-primary flex-shrink-0" style="font-size:20px">grading</span>
+<p id="rating-status" class="flex-1 min-w-0"></p>
+<button id="rating-rubric-btn" type="button" class="flex-shrink-0 px-2 py-1 rounded border border-outline-variant bg-surface hover:border-primary hover:text-primary font-label-caps text-label-caps transition-colors" data-i18n="rating.rubricBtn">เกณฑ์การให้คะแนน</button>
+</div>
 <!-- Comparison Grid -->
 <section class="w-full max-w-5xl mx-auto grid grid-cols-1 gap-6 lg:grid-cols-2">
 <!-- Model Card 1 -->
-<div class="bg-surface-container rounded-xl border border-outline-variant flex flex-col h-[600px] hover:border-primary transition-colors group"><div class="p-4 border-b border-outline-variant flex justify-between items-center bg-surface-container-lowest rounded-t-xl"><div><h2 class="font-headline-md text-headline-md text-on-surface">Non RAG</h2><p id="card-nonrag-model" class="font-code-base text-code-base text-on-surface-variant" data-i18n="card.noModel">no model selected</p></div><span class="px-2 py-1 bg-status-success/15 text-status-success font-label-caps text-label-caps rounded">LIVE</span></div><div id="card-nonrag-body" class="flex-1 p-4 overflow-y-auto font-body-base text-body-base text-on-surface"><p class="mb-4" data-i18n="card.nonrag.p1">This baseline model generates responses using only its internal weights. It does not have access to external documents or real-time data, relying entirely on its pre-trained knowledge base.</p><p class="" data-i18n="card.nonrag.p2">Ideal for general reasoning tasks where external context is not required. Pick a model above and hit SUBMIT to try it for real.</p></div><div class="p-4 bg-surface-container-low border-t border-outline-variant rounded-b-xl space-y-2"><div class="flex justify-between font-code-base text-code-base text-sm"><span class="text-on-surface-variant" data-i18n="card.speed">Speed:</span><span id="card-nonrag-speed" class="text-tertiary">—</span></div><div class="flex justify-between font-code-base text-code-base text-sm"><span class="text-on-surface-variant" data-i18n="card.latency">Latency:</span><span id="card-nonrag-latency" class="text-on-surface">—</span></div><div class="w-full bg-surface-variant h-1 rounded overflow-hidden"><div id="card-nonrag-bar" class="bg-tertiary h-full w-[0%] transition-all"></div></div></div></div>
+<div class="bg-surface-container rounded-xl border border-outline-variant flex flex-col h-[600px] hover:border-primary transition-colors group"><div class="p-4 border-b border-outline-variant flex flex-wrap gap-2 justify-between items-center bg-surface-container-lowest rounded-t-xl"><div><h2 class="font-headline-md text-headline-md text-on-surface">Non RAG</h2><p id="card-nonrag-model" class="font-code-base text-code-base text-on-surface-variant" data-i18n="card.noModel">no model selected</p></div><div data-score-card="nonrag" class="flex items-center gap-1 flex-shrink-0"></div></div><div id="card-nonrag-body" class="flex-1 p-4 overflow-y-auto font-body-base text-body-base text-on-surface"><p class="mb-4" data-i18n="card.nonrag.p1">This baseline model generates responses using only its internal weights. It does not have access to external documents or real-time data, relying entirely on its pre-trained knowledge base.</p><p class="" data-i18n="card.nonrag.p2">Ideal for general reasoning tasks where external context is not required. Pick a model above and hit SUBMIT to try it for real.</p></div><div class="p-4 bg-surface-container-low border-t border-outline-variant rounded-b-xl space-y-2"><div class="flex justify-between font-code-base text-code-base text-sm"><span class="text-on-surface-variant" data-i18n="card.speed">Speed:</span><span id="card-nonrag-speed" class="text-tertiary">—</span></div><div class="flex justify-between font-code-base text-code-base text-sm"><span class="text-on-surface-variant" data-i18n="card.latency">Latency:</span><span id="card-nonrag-latency" class="text-on-surface">—</span></div><div class="w-full bg-surface-variant h-1 rounded overflow-hidden"><div id="card-nonrag-bar" class="bg-tertiary h-full w-[0%] transition-all"></div></div></div></div>
 <!-- Model Card 2 -->
-<div class="bg-surface-container rounded-xl border border-outline-variant flex flex-col h-[600px] hover:border-primary transition-colors group"><div class="p-4 border-b border-outline-variant flex justify-between items-center bg-surface-container-lowest rounded-t-xl"><div><h2 class="font-headline-md text-headline-md text-on-surface">Naive RAG</h2><p id="card-naiverag-model" class="font-code-base text-code-base text-on-surface-variant" data-i18n="card.noModel">no model selected</p></div><span class="px-2 py-1 bg-status-success/15 text-status-success font-label-caps text-label-caps rounded">LIVE</span></div><div id="card-naiverag-body" class="flex-1 p-4 overflow-y-auto font-body-base text-body-base text-on-surface"><p class="mb-4" data-i18n="card.naive.p1">A standard RAG implementation that retrieves relevant document chunks based on vector similarity and appends them to the prompt context before generation.</p><p class="" data-i18n="card.naive.p2">Provides factual grounding but may struggle with complex multi-hop queries or large document sets. Pick a model above and hit SUBMIT to try it for real.</p></div><div class="p-4 bg-surface-container-low border-t border-outline-variant rounded-b-xl space-y-2"><div class="flex justify-between font-code-base text-code-base text-sm"><span class="text-on-surface-variant" data-i18n="card.speed">Speed:</span><span id="card-naiverag-speed" class="text-tertiary">—</span></div><div class="flex justify-between font-code-base text-code-base text-sm"><span class="text-on-surface-variant" data-i18n="card.retrieval">Retrieval:</span><span id="card-naiverag-retrieval" class="text-on-surface">—</span></div><div class="w-full bg-surface-variant h-1 rounded overflow-hidden"><div id="card-naiverag-bar" class="bg-tertiary h-full w-[0%] transition-all"></div></div></div></div>
+<div class="bg-surface-container rounded-xl border border-outline-variant flex flex-col h-[600px] hover:border-primary transition-colors group"><div class="p-4 border-b border-outline-variant flex flex-wrap gap-2 justify-between items-center bg-surface-container-lowest rounded-t-xl"><div><h2 class="font-headline-md text-headline-md text-on-surface">Naive RAG</h2><p id="card-naiverag-model" class="font-code-base text-code-base text-on-surface-variant" data-i18n="card.noModel">no model selected</p></div><div data-score-card="naive" class="flex items-center gap-1 flex-shrink-0"></div></div><div id="card-naiverag-body" class="flex-1 p-4 overflow-y-auto font-body-base text-body-base text-on-surface"><p class="mb-4" data-i18n="card.naive.p1">A standard RAG implementation that retrieves relevant document chunks based on vector similarity and appends them to the prompt context before generation.</p><p class="" data-i18n="card.naive.p2">Provides factual grounding but may struggle with complex multi-hop queries or large document sets. Pick a model above and hit SUBMIT to try it for real.</p></div><div class="p-4 bg-surface-container-low border-t border-outline-variant rounded-b-xl space-y-2"><div class="flex justify-between font-code-base text-code-base text-sm"><span class="text-on-surface-variant" data-i18n="card.speed">Speed:</span><span id="card-naiverag-speed" class="text-tertiary">—</span></div><div class="flex justify-between font-code-base text-code-base text-sm"><span class="text-on-surface-variant" data-i18n="card.retrieval">Retrieval:</span><span id="card-naiverag-retrieval" class="text-on-surface">—</span></div><div class="w-full bg-surface-variant h-1 rounded overflow-hidden"><div id="card-naiverag-bar" class="bg-tertiary h-full w-[0%] transition-all"></div></div></div></div>
 <!-- Model Card 3 -->
-<div class="bg-surface-container rounded-xl border border-outline-variant flex flex-col h-[600px] hover:border-primary transition-colors group"><div class="p-4 border-b border-outline-variant flex justify-between items-center bg-surface-container-lowest rounded-t-xl"><div><h2 class="font-headline-md text-headline-md text-on-surface">Advanced RAG</h2><p id="card-advrag-model" class="font-code-base text-code-base text-on-surface-variant" data-i18n="card.noModel">no model selected</p></div><span class="px-2 py-1 bg-status-success/15 text-status-success font-label-caps text-label-caps rounded">LIVE</span></div><div id="card-advrag-body" class="flex-1 p-4 overflow-y-auto font-body-base text-body-base text-on-surface"><p class="mb-4" data-i18n="card.adv.p1">Chunking + hybrid (sparse + dense) retrieval + cross-encoder reranking, top_k=10. Optimized for high precision by re-scoring a wider candidate pool before generation.</p><p class="" data-i18n="card.adv.p2">Pick a model above and hit SUBMIT to try it for real (the extra reranking step makes it a little slower than Naive RAG).</p></div><div class="p-4 bg-surface-container-low border-t border-outline-variant rounded-b-xl space-y-2"><div class="flex justify-between font-code-base text-code-base text-sm"><span class="text-on-surface-variant" data-i18n="card.speed">Speed:</span><span id="card-advrag-speed" class="text-tertiary">—</span></div><div class="flex justify-between font-code-base text-code-base text-sm"><span class="text-on-surface-variant" data-i18n="card.retrieval">Retrieval:</span><span id="card-advrag-retrieval" class="text-on-surface">—</span></div><div class="w-full bg-surface-variant h-1 rounded overflow-hidden"><div id="card-advrag-bar" class="bg-tertiary h-full w-[0%] transition-all"></div></div></div></div>
+<div class="bg-surface-container rounded-xl border border-outline-variant flex flex-col h-[600px] hover:border-primary transition-colors group"><div class="p-4 border-b border-outline-variant flex flex-wrap gap-2 justify-between items-center bg-surface-container-lowest rounded-t-xl"><div><h2 class="font-headline-md text-headline-md text-on-surface">Advanced RAG</h2><p id="card-advrag-model" class="font-code-base text-code-base text-on-surface-variant" data-i18n="card.noModel">no model selected</p></div><div data-score-card="adv" class="flex items-center gap-1 flex-shrink-0"></div></div><div id="card-advrag-body" class="flex-1 p-4 overflow-y-auto font-body-base text-body-base text-on-surface"><p class="mb-4" data-i18n="card.adv.p1">Chunking + hybrid (sparse + dense) retrieval + cross-encoder reranking, top_k=10. Optimized for high precision by re-scoring a wider candidate pool before generation.</p><p class="" data-i18n="card.adv.p2">Pick a model above and hit SUBMIT to try it for real (the extra reranking step makes it a little slower than Naive RAG).</p></div><div class="p-4 bg-surface-container-low border-t border-outline-variant rounded-b-xl space-y-2"><div class="flex justify-between font-code-base text-code-base text-sm"><span class="text-on-surface-variant" data-i18n="card.speed">Speed:</span><span id="card-advrag-speed" class="text-tertiary">—</span></div><div class="flex justify-between font-code-base text-code-base text-sm"><span class="text-on-surface-variant" data-i18n="card.retrieval">Retrieval:</span><span id="card-advrag-retrieval" class="text-on-surface">—</span></div><div class="w-full bg-surface-variant h-1 rounded overflow-hidden"><div id="card-advrag-bar" class="bg-tertiary h-full w-[0%] transition-all"></div></div></div></div>
 <div class="bg-surface-container rounded-xl border border-outline-variant flex flex-col h-[600px] hover:border-primary transition-colors group">
-<div class="p-4 border-b border-outline-variant flex justify-between items-center bg-surface-container-lowest rounded-t-xl">
+<div class="p-4 border-b border-outline-variant flex flex-wrap gap-2 justify-between items-center bg-surface-container-lowest rounded-t-xl">
 <div>
 <h2 class="font-headline-md text-headline-md text-on-surface">Modular RAG</h2>
 <p id="card-modrag-model" class="font-code-base text-code-base text-on-surface-variant" data-i18n="card.noModel">no model selected</p>
 </div>
-<span class="px-2 py-1 bg-status-success/15 text-status-success font-label-caps text-label-caps rounded">LIVE</span>
+<div data-score-card="mod" class="flex items-center gap-1 flex-shrink-0"></div>
 </div>
 <div id="card-modrag-body" class="flex-1 p-4 overflow-y-auto font-body-base text-body-base text-on-surface">
 <p class="mb-4" data-i18n="card.mod.p1">LLM decomposes the question into sub-issues, searches + reranks each one independently, then keeps only the global top-3 highest-reranked passages across all sub-issues for generation.</p>
@@ -346,6 +353,45 @@
 <button id="case-close" type="button" class="p-1 text-on-surface-variant hover:text-on-surface flex-shrink-0" aria-label="ปิด" data-i18n-aria-label="close"><span class="material-symbols-outlined">close</span></button>
 </div>
 <div id="case-body" class="flex-1 overflow-y-auto p-4 space-y-5 font-body-base text-body-base text-on-surface"></div>
+</div>
+</div>
+
+<!-- Scoring guide (rating.js) -->
+<div id="rubric-overlay" class="hidden fixed inset-0 bg-inverse-surface/40 z-[85] items-center justify-center p-4">
+<div class="bg-surface-container-lowest rounded-xl border border-outline-variant shadow-lg w-full max-w-xl max-h-[90vh] flex flex-col" role="dialog" aria-modal="true" aria-labelledby="rubric-title">
+<div class="p-4 border-b border-outline-variant flex items-start justify-between gap-4">
+<h2 id="rubric-title" class="font-headline-md text-headline-md text-on-surface" data-i18n="rating.rubricTitle">เกณฑ์การให้คะแนน (0–5)</h2>
+<button id="rubric-close" type="button" class="p-1 text-on-surface-variant hover:text-on-surface flex-shrink-0" aria-label="ปิด" data-i18n-aria-label="close"><span class="material-symbols-outlined">close</span></button>
+</div>
+<div class="flex-1 overflow-y-auto p-4 space-y-3 font-body-base text-body-base text-on-surface">
+<p class="text-on-surface-variant" data-i18n="rating.rubricIntro"></p>
+<ol id="rubric-list" class="space-y-2"></ol>
+<p class="font-body-sm text-body-sm text-on-surface-variant" data-i18n="rating.rubricNote"></p>
+</div>
+</div>
+</div>
+
+<!-- Research consent, asked before an account's first score (rating.js) -->
+<div id="consent-overlay" class="hidden fixed inset-0 bg-inverse-surface/40 z-[86] items-center justify-center p-4">
+<div class="bg-surface-container-lowest rounded-xl border border-outline-variant shadow-lg w-full max-w-xl max-h-[90vh] flex flex-col" role="dialog" aria-modal="true" aria-labelledby="consent-title">
+<div class="p-4 border-b border-outline-variant">
+<h2 id="consent-title" class="font-headline-md text-headline-md text-on-surface" data-i18n="consent.title">การเก็บข้อมูลเพื่อการวิจัย</h2>
+</div>
+<div class="flex-1 overflow-y-auto p-4 space-y-3 font-body-base text-body-base text-on-surface">
+<p data-i18n="consent.p1"></p>
+<ul class="list-disc pl-6 space-y-1">
+<li data-i18n="consent.i1"></li>
+<li data-i18n="consent.i2"></li>
+<li data-i18n="consent.i3"></li>
+</ul>
+<p data-i18n="consent.p2"></p>
+<p class="text-on-surface-variant" data-i18n="consent.p3"></p>
+<p id="consent-error" class="hidden text-status-error font-body-sm text-body-sm"></p>
+</div>
+<div class="p-4 border-t border-outline-variant flex justify-end gap-2">
+<button id="consent-decline" type="button" class="px-4 py-2 rounded border border-outline-variant text-on-surface-variant hover:text-on-surface hover:border-primary font-code-base text-code-base transition-colors" data-i18n="consent.decline">ไม่ยินยอม</button>
+<button id="consent-accept" type="button" class="px-4 py-2 rounded bg-primary text-on-primary hover:opacity-90 font-code-base text-code-base transition-opacity disabled:opacity-50" data-i18n="consent.accept">ยินยอม</button>
+</div>
 </div>
 </div>
 

@@ -3,8 +3,10 @@ SQLite storage for the webui: accounts + login sessions, each account's
 comparison-run history (the comparison dashboard) and chats (the chat page),
 case files (uploaded documents' extracted text, chunked and embedded -- the
 uploaded files themselves are never kept), plus one row per LLM call
-(llm_usage: who, which feature, tokens, time) for a future admin view of
-users and token usage.
+(llm_usage: who, which feature, tokens, time), and the research data: a
+0-5 score per card for a comparison run (compare_ratings, permanent, with its
+own copy of the run) plus each account's admin flag and research consent
+(account_flags).
 
 One file (data/app.db), stdlib only. Every call opens its own short-lived
 connection, which keeps it safe under ThreadingHTTPServer without sharing a
@@ -40,6 +42,10 @@ PBKDF2_ITERATIONS = 200_000
 USERNAME_MIN, USERNAME_MAX = 3, 32
 PASSWORD_MIN = 6
 COMPARE_LIST_LIMIT = 200
+# The comparison cards a rating scores, in the order the page shows them
+# (static/js/cards.js CARD_KEYS); compare_ratings has a score_<key> column each.
+RATING_KEYS = ("nonrag", "naive", "adv", "mod")
+RATING_MIN, RATING_MAX = 0, 5
 CHAT_TITLE_MAX = 80
 CASE_TITLE_MAX = 120
 # A document's progress: queued -> extracting / ocr -> embedding -> ready (or error)
@@ -139,6 +145,28 @@ CREATE TABLE IF NOT EXISTS case_analyses (
     content TEXT NOT NULL,
     meta TEXT
 );
+CREATE TABLE IF NOT EXISTS account_flags (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    research_consent_at REAL,
+    research_consent_version TEXT
+);
+CREATE TABLE IF NOT EXISTS compare_ratings (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    run_id INTEGER UNIQUE REFERENCES compare_runs(id) ON DELETE SET NULL,
+    created_at REAL NOT NULL,
+    rubric_version TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    filters TEXT,
+    results TEXT NOT NULL,
+    score_nonrag INTEGER NOT NULL CHECK (score_nonrag BETWEEN 0 AND 5),
+    score_naive INTEGER NOT NULL CHECK (score_naive BETWEEN 0 AND 5),
+    score_adv INTEGER NOT NULL CHECK (score_adv BETWEEN 0 AND 5),
+    score_mod INTEGER NOT NULL CHECK (score_mod BETWEEN 0 AND 5)
+);
+CREATE INDEX IF NOT EXISTS compare_ratings_created ON compare_ratings(created_at);
 """
 
 # 1 = the schema of v2.0.x (databases from before user_version existed read 0
@@ -159,6 +187,22 @@ def _dumps(obj):
 
 def _loads(text):
     return None if text is None else json.loads(text)
+
+
+class AlreadyRated(ValueError):
+    """The run has its rating already; ratings are never replaced."""
+
+
+def ratable(results):
+    """A run can be rated only when every card answered: a result with a
+    response and no error (stopped or failed cards can't be compared)."""
+    if not isinstance(results, dict):
+        return False
+    for k in RATING_KEYS:
+        r = results.get(k)
+        if not isinstance(r, dict) or r.get("error") or not str(r.get("response") or "").strip():
+            return False
+    return True
 
 
 def _hash_password(password, salt):
@@ -270,16 +314,24 @@ class Store:
             return cur.lastrowid
 
     def list_compare_runs(self, user_id, limit=COMPARE_LIST_LIMIT):
-        """Newest first, full entries (the UI restores a run without another request)."""
+        """Newest first, full entries (the UI restores a run without another
+        request), each with its rating ({scores, created_at}) or None."""
+        scores = ", ".join(f"g.score_{k}" for k in RATING_KEYS)
         with self._connect() as conn:
-            rows = conn.execute("SELECT id, ts, model, prompt, filters, results FROM compare_runs "
-                                "WHERE user_id = ? ORDER BY ts DESC, id DESC LIMIT ?", (user_id, limit)).fetchall()
+            rows = conn.execute(f"SELECT r.id, r.ts, r.model, r.prompt, r.filters, r.results, "
+                                f"g.created_at AS rated_at, {scores} FROM compare_runs r "
+                                f"LEFT JOIN compare_ratings g ON g.run_id = r.id "
+                                f"WHERE r.user_id = ? ORDER BY r.ts DESC, r.id DESC LIMIT ?",
+                                (user_id, limit)).fetchall()
         return [self._run_row(r) for r in rows]
 
     @staticmethod
     def _run_row(r):
+        rating = None
+        if r["rated_at"] is not None:
+            rating = {"created_at": r["rated_at"], "scores": {k: r[f"score_{k}"] for k in RATING_KEYS}}
         return {"id": r["id"], "ts": r["ts"], "model": r["model"], "prompt": r["prompt"],
-                "filters": _loads(r["filters"]), "results": _loads(r["results"])}
+                "filters": _loads(r["filters"]), "results": _loads(r["results"]), "rating": rating}
 
     def delete_compare_run(self, user_id, run_id):
         with self._connect() as conn:
@@ -289,6 +341,115 @@ class Store:
     def clear_compare_runs(self, user_id):
         with self._connect() as conn:
             conn.execute("DELETE FROM compare_runs WHERE user_id = ?", (user_id,))
+
+    # ---- research ratings of comparison runs ----
+    # A rating is permanent: one per run, never edited, and it keeps its own
+    # copy of the question and the four answers, so deleting the run from the
+    # history (or the run's account) leaves the research data in place.
+
+    def add_rating(self, user_id, run_id, scores, rubric_version):
+        """Rates one of the user's runs: scores {card key: 0-5} for every
+        card. Returns {id, created_at, scores}. LookupError: no such run of
+        this user. ValueError (message for the UI): bad scores or a card
+        without an answer; AlreadyRated (a ValueError) when it has its rating."""
+        if not isinstance(scores, dict) or set(scores) != set(RATING_KEYS):
+            raise ValueError("ต้องให้คะแนนครบทั้ง 4 การ์ด")
+        for k in RATING_KEYS:
+            v = scores[k]
+            if isinstance(v, bool) or not isinstance(v, int) or not RATING_MIN <= v <= RATING_MAX:
+                raise ValueError(f"คะแนนต้องเป็นจำนวนเต็ม {RATING_MIN}-{RATING_MAX}")
+        now = time.time()
+        with self._connect() as conn:
+            run = conn.execute("SELECT model, prompt, filters, results FROM compare_runs WHERE id = ? AND user_id = ?",
+                               (run_id, user_id)).fetchone()
+            if run is None:
+                raise LookupError("not found")
+            if not ratable(_loads(run["results"])):
+                raise ValueError("ให้คะแนนได้เฉพาะผลที่ทั้ง 4 การ์ดตอบสำเร็จ")
+            try:
+                cur = conn.execute(
+                    "INSERT INTO compare_ratings (user_id, run_id, created_at, rubric_version, model, prompt, filters, "
+                    f"results, {', '.join('score_' + k for k in RATING_KEYS)}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (user_id, run_id, now, rubric_version, run["model"], run["prompt"], run["filters"], run["results"],
+                     *(scores[k] for k in RATING_KEYS)))
+            except sqlite3.IntegrityError:
+                raise AlreadyRated("ผลเทียบนี้ให้คะแนนไปแล้ว แก้ไขไม่ได้") from None
+            return {"id": cur.lastrowid, "created_at": now, "scores": {k: scores[k] for k in RATING_KEYS}}
+
+    def list_ratings(self, since=None, until=None, model=None, with_results=False, rating_id=None):
+        """Every rating (oldest first) with the rater's username, for the
+        admin report: [{id, created_at, user_id, username, run_id,
+        rubric_version, model, prompt, filters, scores[, results]}]."""
+        where, args = [], []
+        if rating_id is not None:
+            where.append("g.id = ?")
+            args.append(rating_id)
+        if since is not None:
+            where.append("g.created_at >= ?")
+            args.append(since)
+        if until is not None:
+            where.append("g.created_at < ?")
+            args.append(until)
+        if model:
+            where.append("g.model = ?")
+            args.append(model)
+        cols = ", ".join(f"g.score_{k}" for k in RATING_KEYS) + (", g.results" if with_results else "")
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT g.id, g.created_at, g.user_id, u.username, g.run_id, g.rubric_version, g.model, g.prompt, "
+                f"g.filters, {cols} FROM compare_ratings g LEFT JOIN users u ON u.id = g.user_id "
+                f"{'WHERE ' + ' AND '.join(where) if where else ''} ORDER BY g.created_at, g.id", args).fetchall()
+        out = []
+        for r in rows:
+            item = {"id": r["id"], "created_at": r["created_at"], "user_id": r["user_id"], "username": r["username"],
+                    "run_id": r["run_id"], "rubric_version": r["rubric_version"], "model": r["model"],
+                    "prompt": r["prompt"], "filters": _loads(r["filters"]),
+                    "scores": {k: r[f"score_{k}"] for k in RATING_KEYS}}
+            if with_results:
+                item["results"] = _loads(r["results"])
+            out.append(item)
+        return out
+
+    def get_rating(self, rating_id):
+        """One rating with its saved answers, or None."""
+        found = self.list_ratings(with_results=True, rating_id=rating_id)
+        return found[0] if found else None
+
+    # ---- per-account flags: admin, research consent ----
+
+    def account_flags(self, user_id):
+        with self._connect() as conn:
+            row = conn.execute("SELECT is_admin, research_consent_at, research_consent_version FROM account_flags "
+                               "WHERE user_id = ?", (user_id,)).fetchone()
+        return {"is_admin": bool(row and row["is_admin"]),
+                "research_consent_at": row["research_consent_at"] if row else None,
+                "research_consent_version": row["research_consent_version"] if row else None}
+
+    def set_admin(self, username, on=True):
+        """False when there's no such user."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT id FROM users WHERE username = ?", (username.strip(),)).fetchone()
+            if row is None:
+                return False
+            conn.execute("INSERT INTO account_flags (user_id, is_admin) VALUES (?, ?) "
+                         "ON CONFLICT(user_id) DO UPDATE SET is_admin = excluded.is_admin", (row["id"], int(bool(on))))
+        return True
+
+    def list_admins(self):
+        with self._connect() as conn:
+            return [r[0] for r in conn.execute("SELECT u.username FROM account_flags f JOIN users u ON u.id = f.user_id "
+                                               "WHERE f.is_admin = 1 ORDER BY u.id")]
+
+    def record_research_consent(self, user_id, version):
+        """The account agreed to its ratings being kept for research; the
+        first agreement's time stays (a later one only updates the version)."""
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute("INSERT INTO account_flags (user_id, research_consent_at, research_consent_version) "
+                         "VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                         "research_consent_at = COALESCE(research_consent_at, excluded.research_consent_at), "
+                         "research_consent_version = excluded.research_consent_version", (user_id, now, version))
+        return self.account_flags(user_id)
 
     # ---- chats ----
 

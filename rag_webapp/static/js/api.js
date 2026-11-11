@@ -20,6 +20,7 @@ export function api(path, opts) {
       if (!r.ok) {
         var err = new Error(data.error || ('HTTP ' + r.status));
         err.status = r.status;
+        err.data = data;
         throw err;
       }
       return data;

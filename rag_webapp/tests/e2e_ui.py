@@ -161,6 +161,7 @@ def start_fake_backend():
     for p in patches:
         p.start()
     server.get_store().create_user("e2e", "e2e-pass1")
+    server.get_store().set_admin("e2e")  # for the research report at /admin
     srv = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=PORT, log_level="warning"))
     threading.Thread(target=srv.run, daemon=True).start()
     while not srv.started:
@@ -266,6 +267,42 @@ def walk(page, shots):
     expect(p.locator("#card-advrag-body")).to_contain_text("คำตอบจำลอง")
     print("  ok  new comparison + restore from history")
 
+    # ---- research scoring of the run on screen: guide, consent, four scores -> saved and locked
+    expect(p.locator("#rating-bar")).to_be_visible()
+    expect(p.locator('[data-score-card="adv"] [data-score]')).to_have_count(6)
+    run.shot("rating-open")
+    p.click("#rating-rubric-btn")
+    expect(p.locator("#rubric-overlay")).to_be_visible()
+    expect(p.locator("#rubric-list li")).to_have_count(6)
+    run.shot("rating-rubric")
+    p.keyboard.press("Escape")
+    expect(p.locator("#rubric-overlay")).to_be_hidden()
+    p.locator('[data-score-card="nonrag"] [data-score="2"]').click()
+    expect(p.locator("#consent-overlay")).to_be_visible()
+    run.shot("rating-consent")
+    p.click("#consent-decline")
+    expect(p.locator("#consent-overlay")).to_be_hidden()
+    expect(p.locator('[data-score-card="nonrag"] [data-score="2"]')).to_have_attribute("aria-pressed", "false")
+    p.locator('[data-score-card="nonrag"] [data-score="2"]').click()
+    p.click("#consent-accept")
+    expect(p.locator("#consent-overlay")).to_be_hidden()
+    expect(p.locator('[data-score-card="nonrag"] [data-score="2"]')).to_have_attribute("aria-pressed", "true")
+    p.locator('[data-score-card="nonrag"] [data-score="1"]').click()  # still changeable before the fourth
+    expect(p.locator('[data-score-card="nonrag"] [data-score="1"]')).to_have_attribute("aria-pressed", "true")
+    p.locator('[data-score-card="naive"] [data-score="3"]').click()
+    p.locator('[data-score-card="adv"] [data-score="5"]').click()
+    expect(p.locator("#rating-status")).to_contain_text("3/4")
+    p.locator('[data-score-card="mod"] [data-score="4"]').click()
+    expect(p.locator('[data-score-card="adv"]')).to_contain_text("5/5")
+    expect(p.locator('[data-score-card="adv"] [data-score]')).to_have_count(0)
+    expect(p.locator("#rating-status")).to_contain_text("บันทึกคะแนนแล้ว")
+    expect(p.locator('#history-list [aria-label="ให้คะแนนแล้ว"]')).to_have_count(1)
+    run.shot("rating-locked")
+    p.reload()
+    p.locator("#history-list [data-history-open]").first.click()
+    expect(p.locator('[data-score-card="nonrag"]')).to_contain_text("1/5")  # stored, still locked
+    print("  ok  scoring: guide, consent, 4 scores saved + locked")
+
     # STOP while the cards stream
     p.fill("#global-prompt", SLOW_QUESTION)
     p.click("#submit-btn")
@@ -273,7 +310,38 @@ def walk(page, shots):
     p.click("#submit-btn")  # now the STOP button
     expect(p.locator("#history-list [data-history-id]")).to_have_count(2, timeout=10000)
     expect(p.locator("#submit-btn")).to_be_enabled()
+    expect(p.locator("#rating-status")).to_contain_text("ให้คะแนนไม่ได้")  # a stopped card has no full answer
     run.shot("compare-stopped")
+
+    # ---- the research report (admins only)
+    p.click("#settings-btn")
+    expect(p.locator("#admin-link")).to_be_visible()
+    p.mouse.click(5, 5)
+    p.goto(BASE + "/admin")
+    expect(p.locator("#admin-content")).to_be_visible()
+    expect(p.locator("#tiles")).to_contain_text("ผลเทียบที่ให้คะแนน")
+    expect(p.locator("#stats-table")).to_contain_text("Advanced RAG")
+    expect(p.locator("#mean-chart svg")).to_be_visible()
+    expect(p.locator("#ratings-table [data-rating-id]")).to_have_count(1)
+    run.shot("admin-report")
+    p.locator("#ratings-table [data-rating-id]").first.click()
+    expect(p.locator("#detail-overlay")).to_be_visible()
+    expect(p.locator("#detail-body")).to_contain_text("คำตอบจำลอง")
+    run.shot("admin-detail")
+    p.keyboard.press("Escape")
+    expect(p.locator("#detail-overlay")).to_be_hidden()
+    with p.expect_download() as dl:
+        p.click("#export-csv")
+    csv_text = Path(dl.value.path()).read_text(encoding="utf-8-sig")
+    assert QUESTION in csv_text and csv_text.strip().endswith("1,3,5,4"), "CSV export misses the rating"
+    p.evaluate("localStorage.setItem('rag_webapp.theme', 'dark')")
+    p.reload()
+    expect(p.locator("#mean-chart svg")).to_be_visible()
+    run.shot("admin-dark")
+    p.evaluate("localStorage.setItem('rag_webapp.theme', 'light')")
+    p.goto(BASE + "/#compare")
+    expect(p.locator("body")).to_have_attribute("data-mode", "compare")
+    print("  ok  research report: stats, detail, CSV, dark")
 
     # ---- settings: dark theme, English
     p.click("#settings-btn")

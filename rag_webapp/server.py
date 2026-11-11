@@ -68,6 +68,8 @@ Every LLM call is logged to the llm_usage table (user, feature, tokens).
 """
 
 import contextvars
+import csv
+import io
 import json
 import mimetypes
 import os
@@ -82,8 +84,8 @@ import urllib.error
 from pathlib import Path
 
 import anyio
-from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi import Depends, FastAPI, File, Form, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
@@ -1011,6 +1013,13 @@ def auth_quota(request: Request):
     check_limit(auth_limiter, client_ip(request))
 
 
+def require_admin(user=Depends(require_user)):
+    """require_user, for an account flagged admin (manage_users.py admin <name>)."""
+    if not get_store().account_flags(user["id"])["is_admin"]:
+        raise ApiError(403, "เฉพาะผู้ดูแลระบบ")
+    return user
+
+
 def llm_quota(user=Depends(require_user)):
     """require_user, plus the per-user cap on LLM requests."""
     check_limit(llm_limiter, user["id"])
@@ -1129,7 +1138,15 @@ def auth_config():
 def start_session(user):
     token = get_store().create_session(user["id"])
     retrieval_models.warmup_async()
-    return JSONResponse({"user": user}, headers=session_cookie(token, db.SESSION_TTL_SEC))
+    return JSONResponse({"user": user_payload(user)}, headers=session_cookie(token, db.SESSION_TTL_SEC))
+
+
+def user_payload(user):
+    """What the page learns about the account: id, username, whether it is
+    an admin (the report link) and whether it agreed to the research notice."""
+    flags = get_store().account_flags(user["id"])
+    return dict(user, is_admin=flags["is_admin"], research_notice_version=RESEARCH_CONSENT_VERSION,
+                research_consent=flags["research_consent_version"] == RESEARCH_CONSENT_VERSION)
 
 
 @app.post("/api/auth/register", dependencies=[Depends(auth_quota), Depends(registration_open)])
@@ -1160,7 +1177,7 @@ def logout(request: Request):
 @app.get("/api/auth/me")
 def me(user=Depends(require_user)):
     retrieval_models.warmup_async()  # page opened with a live session
-    return {"user": user}
+    return {"user": user_payload(user)}
 
 
 @app.post("/api/warmup")
@@ -1258,6 +1275,113 @@ def history_delete(run_id: int, user=Depends(require_user)):
     if not get_store().delete_compare_run(user["id"], run_id):
         raise ApiError(404, "not found")
     return {"ok": True}
+
+
+# ---- research ratings: a 0-5 score per card of a comparison run ----
+# Bump a version when its text changes: accounts are asked to agree again.
+# The notice and the rubric are shown by the page (static/js/i18n.js
+# research.*); the version is stored with each consent and each rating.
+RESEARCH_CONSENT_VERSION = "1"
+RATING_RUBRIC_VERSION = "1"
+
+
+@app.post("/api/research/consent")
+def research_consent(user=Depends(require_user), body=Depends(json_object)):
+    if body.get("version") != RESEARCH_CONSENT_VERSION:
+        raise ApiError(409, "ข้อความแจ้งการเก็บข้อมูลเปลี่ยนแล้ว กรุณาโหลดหน้าใหม่")
+    get_store().record_research_consent(user["id"], RESEARCH_CONSENT_VERSION)
+    return {"user": user_payload(user)}
+
+
+@app.post("/api/history/{run_id:int}/rating")
+def history_rate(run_id: int, user=Depends(require_user), body=Depends(json_object)):
+    """Saves the scores of all four cards at once; a run is rated once and
+    the rating can't be changed (it keeps its own copy of the run)."""
+    if get_store().account_flags(user["id"])["research_consent_version"] != RESEARCH_CONSENT_VERSION:
+        raise ApiError(403, "ต้องยินยอมให้เก็บข้อมูลเพื่อการวิจัยก่อนให้คะแนน", consent_required=True)
+    try:
+        rating = get_store().add_rating(user["id"], run_id, body.get("scores"), RATING_RUBRIC_VERSION)
+    except LookupError:
+        raise ApiError(404, "not found") from None
+    except db.AlreadyRated as e:
+        raise ApiError(409, str(e)) from None
+    except ValueError as e:
+        raise ApiError(400, str(e)) from None
+    return {"rating": rating}
+
+
+# ---- admin: the research report (admin.html) ----
+@app.get("/admin")
+def admin_page():
+    return static_file("admin.html", "text/html; charset=utf-8")
+
+
+def _rating_filters(date_from, date_to, model):
+    """?from=YYYY-MM-DD&to=YYYY-MM-DD (to inclusive, server's local days) & model."""
+    def day(value, name, end=False):
+        if not value:
+            return None
+        try:
+            t = time.mktime(time.strptime(value, "%Y-%m-%d"))
+        except ValueError:
+            raise ApiError(400, f"{name} must be YYYY-MM-DD") from None
+        return t + 86400 if end else t
+    return {"since": day(date_from, "from"), "until": day(date_to, "to", end=True), "model": model or None}
+
+
+@app.get("/api/admin/ratings")
+def admin_ratings(_admin=Depends(require_admin), date_from: str = Query("", alias="from"),
+                  date_to: str = Query("", alias="to"), model: str = ""):
+    import research_stats
+    store = get_store()
+    ratings = store.list_ratings(**_rating_filters(date_from, date_to, model))
+    return {"keys": list(db.RATING_KEYS), "rubric_version": RATING_RUBRIC_VERSION,
+            "summary": research_stats.summarize(ratings, db.RATING_KEYS),
+            "models": sorted({r["model"] for r in store.list_ratings()}),
+            "raters": sorted({r["username"] or "-" for r in ratings}),
+            "ratings": ratings}
+
+
+@app.get("/api/admin/ratings/{rating_id:int}")
+def admin_rating(rating_id: int, _admin=Depends(require_admin)):
+    rating = get_store().get_rating(rating_id)
+    if rating is None:
+        raise ApiError(404, "not found")
+    return {"rating": rating}
+
+
+@app.get("/api/admin/export")
+def admin_export(_admin=Depends(require_admin), fmt: str = Query("csv", alias="format"),
+                 date_from: str = Query("", alias="from"), date_to: str = Query("", alias="to"), model: str = ""):
+    """csv: one row per rated run (scores, question, rater, time) with a BOM
+    so Excel reads the Thai; json: everything, including the saved answers."""
+    filters = _rating_filters(date_from, date_to, model)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    if fmt == "json":
+        ratings = get_store().list_ratings(with_results=True, **filters)
+        return JSONResponse({"keys": list(db.RATING_KEYS), "ratings": ratings},
+                            headers={"Content-Disposition": f'attachment; filename="ratings-{stamp}.json"'})
+    if fmt != "csv":
+        raise ApiError(400, "format must be csv or json")
+    buf = io.StringIO()
+    out = csv.writer(buf)
+    out.writerow(["rating_id", "rated_at", "rater", "model", "rubric_version", "question", "year_from", "year_to",
+                  "top_k", *(f"score_{k}" for k in db.RATING_KEYS)])
+    for r in get_store().list_ratings(**filters):
+        f = r["filters"] or {}
+        out.writerow([r["id"], time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["created_at"])),
+                      r["username"] or "", r["model"], r["rubric_version"], r["prompt"], f.get("year_from") or "",
+                      f.get("year_to") or "", f.get("top_k") or "", *(r["scores"][k] for k in db.RATING_KEYS)])
+    return Response("﻿" + buf.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="ratings-{stamp}.csv"'})
+
+
+@app.get("/api/admin/usage")
+def admin_usage(_admin=Depends(require_admin), days: str = "30"):
+    # parsed by hand: a FastAPI validation error wouldn't have the {"error"} shape
+    if not days.isdigit() or not 1 <= int(days) <= 3650:
+        raise ApiError(400, "days must be 1-3650")
+    return {"days": int(days), "usage": get_store().usage_summary(since=time.time() - int(days) * 86400)}
 
 
 # ---- chats ----

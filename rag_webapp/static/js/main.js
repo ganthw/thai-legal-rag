@@ -8,12 +8,14 @@ import { setSettingsOpen, settingsMenuOpen, setNav } from './settings.js';
 import { currentUser, startAuth } from './auth.js';
 import { setMode } from './mode.js';
 import { setSubmitMode } from './compare.js';
+import { closeRatingDialog } from './rating.js';
 import './chat.js';
 import './cases.js';
 
 document.addEventListener('keydown', function (e) {
   if (e.key !== 'Escape') return;
   // Close the topmost layer only: the case viewer sits above everything else.
+  if (closeRatingDialog()) return;
   if (caseViewerOpen()) { closeCase(); return; }
   if (filtersOpen()) { closeFilters(); return; }
   if (settingsMenuOpen()) { setSettingsOpen(false); return; }

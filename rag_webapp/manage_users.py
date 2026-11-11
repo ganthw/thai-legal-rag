@@ -6,6 +6,7 @@ default data/app.db).
     python manage_users.py list
     python manage_users.py add <username> [--password PW]     # no --password: a random one is printed
     python manage_users.py passwd <username> [--password PW]  # also logs that user out everywhere
+    python manage_users.py admin <username> [--off]           # the research report at /admin
 """
 import argparse
 import secrets
@@ -26,12 +27,22 @@ def main(argv=None):
         p = sub.add_parser(name, help=text)
         p.add_argument("username")
         p.add_argument("--password", help="default: generate a random one")
+    p = sub.add_parser("admin", help="let an account open the research report (/admin)")
+    p.add_argument("username")
+    p.add_argument("--off", action="store_true", help="take the admin right away instead")
     args = parser.parse_args(argv)
 
     store = db.Store()
     if args.cmd == "list":
+        admins = set(store.list_admins())
         for u in store.list_users():
-            print(f"{u['id']:>4}  {u['username']}")
+            print(f"{u['id']:>4}  {u['username']}" + ("  (admin)" if u["username"] in admins else ""))
+        return 0
+    if args.cmd == "admin":
+        if not store.set_admin(args.username, not args.off):
+            print(f"no such user: {args.username}", file=sys.stderr)
+            return 1
+        print(f"admin {'off' if args.off else 'on'}: {args.username}")
         return 0
     password = new_password(args.password)
     try:

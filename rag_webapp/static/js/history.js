@@ -7,6 +7,7 @@ import { cards, CARD_KEYS, setModelLabels, resetStats, setRetrieved, renderResul
 import { modelSelect } from './status.js';
 import { describeFilters } from './filters.js';
 import { setExportRun } from './exporter.js';
+import { setRatingRun } from './rating.js';
 
 var historyNote = document.getElementById('history-note');
 var LEGACY_HISTORY_KEY = 'rag_webapp.history.v1';  // where runs lived before accounts existed
@@ -18,14 +19,19 @@ var initialCardHtml = {};  // card placeholders, restored by "เทียบใ
 CARD_KEYS.forEach(function (k) { initialCardHtml[k] = cards[k].body.innerHTML; });
 
 function fromServerRun(r) {
-  return { id: String(r.id), ts: r.ts * 1000, model: r.model, prompt: r.prompt, results: r.results, filters: r.filters };
+  return { id: String(r.id), ts: r.ts * 1000, model: r.model, prompt: r.prompt, results: r.results, filters: r.filters,
+    rating: r.rating || null };
 }
+
+// Once the run on screen is scored, its row gets the scored mark.
+function rated() { renderHistoryList(); }
 
 export function refreshHistory() {
   return api('/api/history').then(function (d) {
     historyCache = (d.runs || []).map(fromServerRun);
     if (currentEntry) {
       currentEntry = historyCache.filter(function (h) { return h.id === currentEntry.id; })[0] || null;
+      setRatingRun(currentEntry, rated);
     }
     renderHistoryList();
   });
@@ -35,12 +41,17 @@ function loadHistory() { return historyCache; }
 
 // Shown at once; the id becomes the server's when the save comes back.
 export function addHistoryEntry(model, prompt, results, filters) {
-  var entry = { id: 'pending-' + Date.now(), ts: Date.now(), model: model, prompt: prompt, results: results, filters: filters };
+  var entry = { id: 'pending-' + Date.now(), ts: Date.now(), model: model, prompt: prompt, results: results, filters: filters, rating: null };
   historyCache.unshift(entry);
   currentEntry = entry;
   renderHistoryList();
+  setRatingRun(entry, rated);  // scoring opens once the server has the run's id
   api('/api/history', { method: 'POST', body: { model: model, prompt: prompt, results: results, filters: filters, ts: entry.ts / 1000 } })
-    .then(function (d) { entry.id = String(d.id); renderHistoryList(); })
+    .then(function (d) {
+      entry.id = String(d.id);
+      renderHistoryList();
+      if (currentEntry === entry) setRatingRun(entry, rated);
+    })
     .catch(function (e) { showError(t('err.saveHistory', { e: e.message })); });
   return entry;
 }
@@ -85,6 +96,7 @@ export function renderHistoryList() {
     return '<div class="group flex items-center gap-1 rounded-lg hover:bg-secondary-container text-on-surface-variant" data-history-id="' + escapeHtml(h.id) + '"'
       + (h === currentEntry ? ' aria-current="true"' : '') + '>'
       + '<button type="button" data-history-open class="flex-1 min-w-0 text-left px-2 py-2 font-body-sm text-body-sm truncate" title="' + escapeHtml(tip) + '">' + escapeHtml(h.prompt) + '</button>'
+      + (h.rating ? '<span class="material-symbols-outlined text-status-success flex-shrink-0" style="font-size:16px" title="' + escapeHtml(t('history.rated')) + '" aria-label="' + escapeHtml(t('history.rated')) + '">task_alt</span>' : '')
       + '<button type="button" data-history-delete class="p-1 mr-1 opacity-60 group-hover:opacity-100 hover:text-status-error" aria-label="' + escapeHtml(t('history.deleteItem')) + '">'
       + '<span class="material-symbols-outlined" style="font-size:18px">delete</span></button>'
       + '</div>';
@@ -105,6 +117,7 @@ export function newCompare() {
   clearError();
   historyNote.classList.add('hidden');
   setExportRun(null);
+  setRatingRun(null);
   renderHistoryList();
   promptBox.focus();
 }
@@ -122,6 +135,7 @@ export function restoreHistory(entry) {
   historyNote.textContent = historyNoteText(entry);
   historyNote.classList.remove('hidden');
   setExportRun(entry);
+  setRatingRun(entry, rated);
 }
 
 export function historyNoteText(entry) {
@@ -132,6 +146,7 @@ export function historyNoteText(entry) {
 // A new comparison is starting: nothing in the list is on screen any more.
 export function forgetCurrentRun() {
   currentEntry = null;
+  setRatingRun(null);
   renderHistoryList();
 }
 

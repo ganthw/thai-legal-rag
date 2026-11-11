@@ -43,6 +43,9 @@ export function showAuth(message) {
 function loggedIn(u) {
   user = u;
   document.getElementById('user-name').textContent = u.username;
+  var adminLink = document.getElementById('admin-link');
+  adminLink.classList.toggle('hidden', !u.is_admin);
+  adminLink.classList.toggle('flex', !!u.is_admin);
   authScreen.classList.add('hidden');
   authScreen.classList.remove('flex');
   authPassword.value = '';

@@ -2,7 +2,7 @@
 // Build: `npm run build` in this folder -> ../static/app.css (committed; the server needs no Node).
 module.exports = {
   // every file that writes class names, including the ones built as JS strings
-  content: ["../index.html", "../static/js/**/*.js"],
+  content: ["../index.html", "../admin.html", "../static/js/**/*.js"],
   darkMode: "class",
   // hover: styles only on devices that can hover, so a tap doesn't leave buttons stuck in hover colour
   future: { hoverOnlyWhenSupported: true },

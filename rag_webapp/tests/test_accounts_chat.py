@@ -131,7 +131,9 @@ class AuthTests(FreshStoreTestCase):
         r = api(None).post("/api/auth/login", json={"username": "alice", "password": "secret1"})
         self.assertEqual(r.status_code, 200)
         me = api(None).get("/api/auth/me", headers={"Cookie": cookie_value(r)})
-        self.assertEqual((me.status_code, me.json()), (200, {"user": self.alice}))
+        self.assertEqual(me.status_code, 200)
+        self.assertEqual(me.json()["user"], dict(self.alice, is_admin=False, research_consent=False,
+                                                 research_notice_version=server.RESEARCH_CONSENT_VERSION))
 
     def test_wrong_password_is_401(self):
         r = api(None).post("/api/auth/login", json={"username": "alice", "password": "nope"})

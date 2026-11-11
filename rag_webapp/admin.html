@@ -1,0 +1,116 @@
+<!DOCTYPE html><html lang="th"><head>
+<meta charset="utf-8">
+<meta content="width=device-width, initial-scale=1.0" name="viewport">
+<title>Research Report · CBR-Chatbot</title>
+<script src="/static/js/i18n.js"></script>
+<script src="/static/vendor/marked.min.js"></script>
+<script src="/static/vendor/purify.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&amp;family=JetBrains+Mono:wght@500;600&amp;family=IBM+Plex+Sans+Thai:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
+<script>
+  // Same theme as the main page (its saved choice, else the OS setting).
+  (function () {
+    var saved = null;
+    try { saved = localStorage.getItem('rag_webapp.theme'); } catch (e) {}
+    var dark = saved ? saved === 'dark' : window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    if (dark) document.documentElement.classList.add('dark');
+  })();
+</script>
+<link href="/static/app.css" rel="stylesheet">
+<style>
+  /* chart colors, validated (dataviz validator) on the card surface of each theme */
+  .viz { --viz-bar: #2a78d6; --viz-whisker: #0b0b0b; }
+  html.dark .viz { --viz-bar: #3987e5; --viz-whisker: #f0efec; }
+  .viz-tip { pointer-events: none; }
+</style>
+</head>
+<body class="bg-background text-on-background font-body-base min-h-screen">
+<header class="border-b border-outline-variant bg-surface-container">
+<div class="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+<div>
+<h1 class="font-headline-md text-lg leading-7 font-bold text-primary">รายงานผลประเมินคำตอบ</h1>
+<p class="font-body-sm text-body-sm text-on-surface-variant">คะแนน 0–5 ต่อการ์ด จากหน้าเทียบ RAG · เฉพาะผู้ดูแลระบบ</p>
+</div>
+<div class="flex items-center gap-3 font-label-caps text-label-caps text-on-surface-variant">
+<span id="admin-user"></span>
+<a href="/#compare" class="flex items-center gap-1 px-2 py-1 rounded border border-outline-variant hover:border-primary hover:text-primary"><span class="material-symbols-outlined" style="font-size:16px">arrow_back</span>กลับหน้าหลัก</a>
+</div>
+</div>
+</header>
+
+<main class="max-w-6xl mx-auto px-4 py-6 space-y-6">
+<p id="admin-message" class="hidden p-4 rounded-xl border border-outline-variant bg-surface-container-low"></p>
+
+<div id="admin-content" class="hidden space-y-6">
+<!-- filters: one row above everything they affect -->
+<form id="filter-form" class="flex flex-wrap items-end gap-3 font-body-sm text-body-sm">
+<label class="space-y-1"><span class="block font-label-caps text-label-caps text-on-surface-variant">ตั้งแต่วันที่</span><input id="f-from" type="date" class="bg-surface text-on-surface border border-outline-variant rounded px-2 py-1.5"></label>
+<label class="space-y-1"><span class="block font-label-caps text-label-caps text-on-surface-variant">ถึงวันที่</span><input id="f-to" type="date" class="bg-surface text-on-surface border border-outline-variant rounded px-2 py-1.5"></label>
+<label class="space-y-1"><span class="block font-label-caps text-label-caps text-on-surface-variant">โมเดล</span><select id="f-model" class="bg-surface text-on-surface border border-outline-variant rounded px-2 py-1.5 pr-8"><option value="">ทั้งหมด</option></select></label>
+<button type="submit" class="px-3 py-1.5 rounded bg-primary text-on-primary font-code-base text-code-base hover:opacity-90">ใช้ตัวกรอง</button>
+<button id="f-reset" type="button" class="px-3 py-1.5 rounded border border-outline-variant text-on-surface-variant hover:border-primary hover:text-primary font-code-base text-code-base">ล้าง</button>
+<span class="flex-1"></span>
+<a id="export-csv" class="px-3 py-1.5 rounded border border-outline-variant hover:border-primary hover:text-primary font-code-base text-code-base flex items-center gap-1" href="/api/admin/export?format=csv"><span class="material-symbols-outlined" style="font-size:16px">download</span>CSV</a>
+<a id="export-json" class="px-3 py-1.5 rounded border border-outline-variant hover:border-primary hover:text-primary font-code-base text-code-base flex items-center gap-1" href="/api/admin/export?format=json"><span class="material-symbols-outlined" style="font-size:16px">download</span>JSON (รวมคำตอบ)</a>
+</form>
+
+<!-- headline numbers -->
+<section id="tiles" class="grid grid-cols-2 md:grid-cols-4 gap-3"></section>
+
+<section class="bg-surface-container-lowest rounded-xl border border-outline-variant p-4 space-y-3">
+<div>
+<h2 class="font-headline-md text-headline-md text-on-surface">คะแนนเฉลี่ยรายวิธี</h2>
+<p class="font-body-sm text-body-sm text-on-surface-variant">แท่ง = ค่าเฉลี่ย · เส้น = ช่วงความเชื่อมั่น 95% ของค่าเฉลี่ย (t) · ชี้ที่แท่งเพื่อดูรายละเอียด</p>
+</div>
+<div id="mean-chart" class="viz relative"></div>
+<div class="overflow-x-auto"><table id="stats-table" class="w-full font-body-sm text-body-sm"></table></div>
+</section>
+
+<section class="bg-surface-container-lowest rounded-xl border border-outline-variant p-4 space-y-3">
+<div>
+<h2 class="font-headline-md text-headline-md text-on-surface">การกระจายคะแนน</h2>
+<p class="font-body-sm text-body-sm text-on-surface-variant">จำนวนครั้งที่แต่ละวิธีได้คะแนนนั้น (ร้อยละของแถว) · สีเข้มขึ้น = สัดส่วนมากขึ้น</p>
+</div>
+<div class="overflow-x-auto"><table id="dist-table" class="w-full font-body-sm text-body-sm"></table></div>
+</section>
+
+<section class="bg-surface-container-lowest rounded-xl border border-outline-variant p-4 space-y-3">
+<div>
+<h2 class="font-headline-md text-headline-md text-on-surface">ทดสอบความแตกต่าง</h2>
+<p class="font-body-sm text-body-sm text-on-surface-variant">ทุกวิธีตอบคำถามเดียวกัน จึงเทียบแบบจับคู่ (related samples)</p>
+</div>
+<div id="friedman" class="font-body-base text-body-base text-on-surface space-y-1"></div>
+<div class="overflow-x-auto"><table id="pairs-table" class="w-full font-body-sm text-body-sm"></table></div>
+</section>
+
+<section class="bg-surface-container-lowest rounded-xl border border-outline-variant p-4 space-y-3">
+<div class="flex flex-wrap items-baseline justify-between gap-2">
+<h2 class="font-headline-md text-headline-md text-on-surface">รายการที่ให้คะแนน</h2>
+<p class="font-body-sm text-body-sm text-on-surface-variant">กดที่แถวเพื่อดูคำถามและคำตอบทั้ง 4 การ์ดที่บันทึกไว้</p>
+</div>
+<div class="overflow-x-auto max-h-[480px] overflow-y-auto"><table id="ratings-table" class="w-full font-body-sm text-body-sm"></table></div>
+</section>
+
+<section class="bg-surface-container-lowest rounded-xl border border-outline-variant p-4 space-y-3">
+<h2 class="font-headline-md text-headline-md text-on-surface">การใช้งาน LLM (30 วันล่าสุด)</h2>
+<div id="usage" class="space-y-3"></div>
+</section>
+</div>
+</main>
+
+<!-- one rating's saved question + answers -->
+<div id="detail-overlay" class="hidden fixed inset-0 bg-inverse-surface/40 z-[80] items-center justify-center p-4">
+<div class="bg-surface-container-lowest rounded-xl border border-outline-variant shadow-lg w-full max-w-5xl max-h-[90vh] flex flex-col" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+<div class="p-4 border-b border-outline-variant flex items-start justify-between gap-4">
+<div class="min-w-0">
+<h2 id="detail-title" class="font-headline-md text-headline-md text-on-surface break-words"></h2>
+<p id="detail-subtitle" class="font-code-base text-code-base text-on-surface-variant mt-1"></p>
+</div>
+<button id="detail-close" type="button" class="p-1 text-on-surface-variant hover:text-on-surface flex-shrink-0" aria-label="ปิด"><span class="material-symbols-outlined">close</span></button>
+</div>
+<div id="detail-body" class="flex-1 overflow-y-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
+</div>
+</div>
+
+<script type="module" src="/static/js/admin.js"></script>
+</body></html>
