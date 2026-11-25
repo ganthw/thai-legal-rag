@@ -38,6 +38,15 @@ def parse_case_numbers(text):
     return out
 
 
+def case_number_keys(case_number):
+    """Every key a record's case number is known by: "1131 - 1132/2533" and
+    "1131/2533" share one, "ADMIN 5/2560" and "5/2560" too."""
+    keys = set()
+    for m in CASE_RE.finditer(str(case_number or "").translate(THAI_DIGITS)):
+        keys.update(_keys(*m.groups()))
+    return keys
+
+
 class CaseNumberIndex:
     """case number -> docids, from the chunk index's meta (one row per case is
     enough). One number often has several docids: a judgment that laid down

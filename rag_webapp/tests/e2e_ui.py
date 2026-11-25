@@ -39,6 +39,7 @@ PORT = 8765
 BASE = f"http://127.0.0.1:{PORT}"
 MODEL = "typhoon-test:4b"
 QUESTION = "ลูกจ้างถูกเลิกจ้างโดยไม่มีความผิด ทำงานมา 10 ปี ได้ค่าชดเชยเท่าไร"
+CUT_QUESTION = "คำถามที่คำตอบยาวเกินเพดาน"
 SLOW_QUESTION = "คำถามช้า สำหรับทดสอบปุ่มหยุด"
 
 
@@ -56,7 +57,7 @@ class FakeStream:
         slow = SLOW_QUESTION in prompt
         words = ["คำตอบ", "จำลอง", " ตาม", "คำพิพากษา", " [1]", " และ [2, 9]"] * (12 if slow else 1)
         self.lines = [json.dumps({"response": w}).encode() + b"\n" for w in words]
-        self.lines.append(json.dumps({"done": True, "eval_count": len(words), "eval_duration": 10**9,
+        self.lines.append(json.dumps({"done": True, "eval_count": server.GEN_OPTIONS["num_predict"] if CUT_QUESTION in prompt else len(words), "eval_duration": 10**9,
                                       "prompt_eval_count": 100}).encode() + b"\n")
         self.delay = 0.25 if slow else 0.02
         self.closed = False
@@ -232,6 +233,11 @@ def walk(page, shots):
     expect(p.locator("#case-title")).to_have_text("คำพิพากษาศาลฎีกาที่ 101/2560")
     p.click("#case-close")
     print("  ok  citations open their source (chat)")
+    expect(p.locator("#chat-messages")).not_to_contain_text("ส่วนท้ายจึงถูกตัด")
+    p.fill("#chat-input", CUT_QUESTION)
+    p.press("#chat-input", "Enter")
+    expect(p.locator("#chat-messages")).to_contain_text("ส่วนท้ายจึงถูกตัด")
+    print("  ok  an answer at the length limit says so (chat)")
 
     # ---- comparison dashboard
     p.locator('#sidenav [data-mode-tab="compare"]').click()

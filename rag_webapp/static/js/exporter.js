@@ -97,6 +97,7 @@ function toMarkdown(run) {
     }
     out.push('**' + t('md.answer') + '**', '', d.response || '_' + t('md.noAnswer') + '_', '');
     if (d.error) out.push('> ' + d.error, '');
+    else if (d.cut_off) out.push('> ' + t('result.cutOff'), '');
   });
   return out.join('\n');
 }

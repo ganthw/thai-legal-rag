@@ -322,6 +322,10 @@ function renderAssistant(block, msg, userText) {
     block.notice.classList.remove('hidden');
     block.notice.classList.toggle('text-status-error', !meta.stopped);
     block.notice.classList.toggle('text-on-surface-variant', !!meta.stopped);
+  } else if (meta.cut_off) {
+    block.notice.textContent = t('result.cutOff');
+    block.notice.classList.remove('hidden');
+    block.notice.classList.add('text-tertiary');
   }
   var bits = [];
   if (meta.model) bits.push(esc(meta.model));

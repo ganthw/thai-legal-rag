@@ -172,6 +172,13 @@ class ModularRagDecomposeTests(unittest.TestCase):
         result = self.rag._decompose("original question", "some-model")
         self.assertEqual(result, ["real question"])
 
+    @patch("server.ollama_generate_json")
+    def test_drops_sections_the_question_did_not_name(self, mock_gen):
+        mock_gen.return_value = {"sub_queries": ["โพสต์ว่าร้ายผิดตามมาตรา 345 แห่งประมวลกฎหมายอาญาหรือไม่",
+                                                 "โพสต์ว่าร้ายผิดตามประมวลกฎหมายอาญาหรือไม่", "มาตรา 345"]}
+        self.assertEqual(self.rag._decompose("โพสต์ว่าร้ายผิดหรือไม่", "m"),
+                         ["โพสต์ว่าร้ายผิดตามประมวลกฎหมายอาญาหรือไม่"])
+
 
 class HandleGenerateNonragTests(unittest.TestCase):
     """/api/generate -- the plain Non-RAG passthrough to Ollama."""
@@ -270,6 +277,13 @@ class HandleGenerateRagTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual([(x["n"], x["case_number"]) for x in r.json()["retrieved"]],
                          [(1, "1/2500"), (2, "1/2500"), (3, "2/2510")])
+
+    @patch("server.ollama_generate")
+    def test_an_answer_at_the_token_cap_is_marked_cut_off(self, mock_gen):
+        cap = server.GEN_OPTIONS["num_predict"]
+        for tokens, cut in ((cap, True), (cap - 1, False)):
+            mock_gen.return_value = {"response": "answer", "eval_count": tokens}
+            self.assertIs(self._post(self._fake_rag([]), {"model": "m", "prompt": "q"}).json()["cut_off"], cut)
 
     @patch("server.ollama_generate")
     def test_retrieved_carries_docid_and_matched_text(self, mock_gen):

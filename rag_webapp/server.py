@@ -192,9 +192,11 @@ def get_store():
 # think=False + a num_predict cap mirrors rag_pipeline's ollama_client.generate()
 # defaults -- without them typhoon (a Qwen3-based thinking model) sometimes
 # burns a long time on hidden reasoning or, rarely, runs away repeating
-# itself until it exhausts the context window.
+# itself until it exhausts the context window. 2048 is the RunPod worker's own
+# cap (768 until v2.2.0 cut about half of the cards' answers off mid-sentence);
+# an answer that still reaches it is marked `cut_off`.
 # Every call uses the same num_ctx: Ollama reloads the model when it changes.
-GEN_OPTIONS = {"temperature": 0.2, "num_predict": 768, "num_ctx": NUM_CTX}
+GEN_OPTIONS = {"temperature": 0.2, "num_predict": 2048, "num_ctx": NUM_CTX}
 JSON_OPTIONS = {"temperature": 0.2, "num_predict": 300, "num_ctx": NUM_CTX}
 GEN_EXTRA = {"think": False, "keep_alive": "30m"}
 
@@ -392,6 +394,12 @@ def llm_generate(model, prompt, source):
     record_usage(source, gen.get("model") or model, gen.get("prompt_eval_count", 0), gen.get("eval_count", 0),
                  gen.get("elapsed_sec"))
     return gen
+
+
+def mark_cut_off(stats):
+    """stats (a finished answer's) with `cut_off`: it ran out of room, so its end is missing."""
+    stats["cut_off"] = (stats.get("eval_count") or 0) >= GEN_OPTIONS["num_predict"]
+    return stats
 
 
 def llm_open_stream(model, prompt, max_tokens=None):
@@ -639,8 +647,9 @@ naive_rag = NaiveRag()
 # `pipeline` (and so on the saved run and its research rating). Bump when a
 # card's retrieval or prompt changes, so answers from before and after can be
 # told apart. (none) = up to v2.1.0; 2 = Advanced/Modular search like the chat
-# (case numbers, มาตรา, repeats dropped, headnotes in the context).
-CARD_PIPELINE_VERSION = "2"
+# (case numbers, มาตรา, repeats dropped, headnotes in the context); 3 = answers up
+# to 2048 tokens (was 768), no made-up มาตรา in Modular's sub-issues, more repeats caught.
+CARD_PIPELINE_VERSION = "3"
 HYBRID_RERANK = {"hybrid": True, "rerank": True}  # the chat's retrieval modules the two cards below use
 
 
@@ -732,7 +741,9 @@ class ModularRag:
     def _decompose(self, question, gen_model):
         try:
             result = llm_generate_json(gen_model, DECOMPOSE_PROMPT.format(question=question), "decompose")
-            sub_queries = [q for q in result.get("sub_queries", []) if q and q.strip()]
+            from retrieval.law_citations import drop_unasked_sections
+            sub_queries = [drop_unasked_sections(q, question) for q in result.get("sub_queries", []) if q and q.strip()]
+            sub_queries = list(dict.fromkeys(q for q in sub_queries if q))  # alike once the made-up numbers are gone
             return sub_queries[:MAX_SUB_QUERIES] or [question]
         except Exception as e:  # noqa: BLE001 -- fall back rather than fail the whole request
             print(f"[modular-rag] decompose failed, falling back to original question: {e}")
@@ -1499,6 +1510,7 @@ def chat_reply_events(chat_id, content, model, modules, filters, history, user_m
                     yield {"type": "token", "text": payload}
                 else:
                     meta.update({k: payload[k] for k in ("elapsed_sec", "tokens_per_sec", "eval_count")})
+                    meta["cut_off"] = mark_cut_off(payload)["cut_off"]
     except GeneratorExit:
         print("[server] chat client disconnected; reply saved as stopped")
         meta.update(stopped=True, error="หยุดการสร้างคำตอบแล้ว", total_elapsed_sec=round(time.time() - t0, 2))
@@ -1908,7 +1920,7 @@ def generate(model, prompt, stream, meta, source, user_id):
         raise ApiError(502, llm_unreachable_message(e)) from None
 
     if not stream:
-        gen.update(meta)
+        mark_cut_off(gen).update(meta)
         return gen
     return ndjson_response(generation_events(resp, model, t0, meta, source), user_id)
 
@@ -1923,7 +1935,7 @@ def generation_events(resp, model, t0, meta, source):
                 if kind == "token":
                     yield {"type": "token", "text": payload}
                 else:
-                    payload.update(meta)
+                    mark_cut_off(payload).update(meta)
                     yield {"type": "done", **payload}
     except GeneratorExit:
         print("[server] client disconnected mid-stream; generation cancelled")

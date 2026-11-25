@@ -22,6 +22,7 @@ Modular. Ollama and the retrievers are passed in, so this module stays
 testable without models.
 """
 import json
+import re
 import unicodedata
 
 from generation.prompts import format_context_block
@@ -283,26 +284,37 @@ def drop_repeats(cands, record_of, k):
     one already kept: the corpus holds many judgments twice under different
     docids -- same case number, headnote typed twice (spacing, a typo, "ป.อ."
     vs "ประมวลกฎหมายอาญา") -- which showed up as two of the five sources.
-    A repeat = same case number and headnotes (full text when there is none)
-    at least REPEAT_SIMILARITY alike, ignoring whitespace; records of one
-    judgment with different headnotes are different holdings and all stay.
+    A repeat = the same case number (a joined or prefixed one too:
+    "1131 - 1132/2533" is "1131/2533") and headnotes (full text when there is
+    none) at least REPEAT_SIMILARITY alike, ignoring whitespace, punctuation
+    and how a law's name is written; records of one judgment with different
+    headnotes are different holdings and all stay.
     record_of(docid) -> the judgments_json record (case_store.get) or None;
     a record that can't be read is never treated as a repeat."""
     from difflib import SequenceMatcher
+    from retrieval.case_numbers import case_number_keys
+    from retrieval.law_citations import normalize_law_names
 
-    kept, bodies = [], []  # bodies: (case_number, headnote) of each kept result
+    def spellings(text):  # as typed, and with law names and punctuation made alike
+        typed = "".join(text.split())[:REPEAT_COMPARE_CHARS]
+        return typed, re.sub(r"[\s.,\-–\"“”'‘’()]+", "", normalize_law_names(text))[:REPEAT_COMPARE_CHARS]
+
+    def alike(a, b):
+        return any(x and y and SequenceMatcher(None, x, y, autojunk=False).ratio() >= REPEAT_SIMILARITY
+                   for x, y in zip(a, b))
+
+    kept, bodies = [], []  # bodies: (case number, its keys, headnote) of each kept result
     for c in cands:
         try:
             record = (record_of(c["docid"]) if c.get("docid") else None) or {}
         except Exception:  # noqa: BLE001 -- unreadable record: keep the result, it just can't be matched
             record = {}
-        body = "".join((record.get("short_text") or record.get("long_text") or "").split())[:REPEAT_COMPARE_CHARS]
-        number = c.get("case_number")
-        if body and any(n == number and SequenceMatcher(None, b, body, autojunk=False).ratio() >= REPEAT_SIMILARITY
-                        for n, b in bodies):
+        body = spellings(record.get("short_text") or record.get("long_text") or "")
+        number, keys = c.get("case_number"), case_number_keys(c.get("case_number"))
+        if any((n == number or k & keys) and alike(b, body) for n, k, b in bodies):
             continue
-        if body:
-            bodies.append((number, body))
+        if body[0]:
+            bodies.append((number, keys, body))
         kept.append(c)
         if len(kept) == k:
             break

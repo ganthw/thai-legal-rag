@@ -131,6 +131,66 @@ def parse_citations(text):
     return out
 
 
+# What ties a section to the words before it, and what may follow its number.
+_SECTION_TIE_RE = re.compile(r"(?:ตาม|ภายใต้|แห่ง|ใน|ของ)\s*$")
+_PARAGRAPH_RE = re.compile(r"\s*(?:วรรค\s?(?:หนึ่ง|สอง|สาม|สี่|ห้า|แรก|ท้าย|สุดท้าย|\d+)|อนุมาตรา\s?\(?\d+\)?|\(\d+\))")
+_LAW_FOLLOWS_RE = re.compile(r"\s*(?:แห่ง|ของ|ใน)?\s*(?=" + "|".join(p for p, _ in _CODE_ALIASES)
+                             + r"|พ\.\s?ร\.|พระราช|พรบ|พรก|ประมวล|ประกาศ|กฎกระทรวง|รัฐธรรมนูญ)")
+
+
+def drop_unasked_sections(text, asked):
+    """`text` (an LLM's rewording of `asked`) without the มาตรา numbers that
+    `asked` doesn't contain: a small model adds made-up ones ("มาตรา 345 แห่ง
+    ประมวลกฎหมายอาญา" for defamation) and the search then follows them. Only
+    the section goes; the name of the law and the rest of the text stay."""
+    allowed = {_section(n) for n in re.findall(NUMBER, (asked or "").translate(THAI_DIGITS))}
+    plain = text.translate(THAI_DIGITS)  # same length: positions match `text`
+    cuts, taken_until = [], 0  # (start, end, what goes in between)
+    for m in SECTION_RE.finditer(plain):
+        if m.start() < taken_until:
+            continue
+        numbers, end = [_section(m.group(1))], m.end()
+        while (more := MORE_RE.match(plain, end)):
+            numbers.append(_section(more.group(1)))
+            end = more.end()
+        taken_until = end
+        kept = [n for n in numbers if n in allowed]
+        if len(kept) == len(numbers):
+            continue
+        if kept:  # "มาตรา 341 และ 345" when only 341 was asked
+            cuts.append((m.start(), end, "มาตรา " + ", ".join(kept)))
+            continue
+        while (p := _PARAGRAPH_RE.match(plain, end)):
+            end = p.end()
+        start = m.start()
+        law = _LAW_FOLLOWS_RE.match(plain, end)
+        if law:  # "ตามมาตรา 345 แห่งประมวลกฎหมายอาญา" -> "ตามประมวลกฎหมายอาญา"
+            end = law.end()
+        elif (tie := _SECTION_TIE_RE.search(plain[:start])):
+            start = tie.start()
+        cuts.append((start, end, ""))
+    for c in CODE_RE.finditer(plain):  # "ป.อ. 345"
+        if c.group("act") or c.group("other"):
+            continue
+        n = CODE_THEN_NUMBER_RE.match(plain, c.end())
+        if n and _section(n.group(1)) not in allowed:
+            cuts.append((c.end(), n.end(), ""))
+    for start, end, between in sorted(cuts, reverse=True):
+        text = text[:start] + between + text[end:]
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def normalize_law_names(text):
+    """The spellings of one law made alike ("ประมวลกฎหมายอาญา" / "ป.อ.",
+    "พระราชบัญญัติ" / "พ.ร.บ.", "ม. 341" / "มาตรา 341", Thai digits), to
+    compare texts typed by different people."""
+    text = (text or "").translate(THAI_DIGITS)
+    for pattern, key in _CODE_ALIASES:
+        text = re.sub(pattern, key, text)
+    text = re.sub(r"พระราชบัญญัติ|พ\.\s?ร\.\s?บ\.|พรบ\.?", "พ.ร.บ.", text)
+    return re.sub(r"(?<![" + THAI_LETTERS + r"])ม\.\s*(?=\d)", "มาตรา", text)
+
+
 def code_matches(asked, cited):
     """An act named by the user may be the start of its full name
     ("พ.ร.บ.คุ้มครองแรงงาน" for "พ.ร.บ.คุ้มครองแรงงาน(ฉบับที่2)..."); codes must match exactly."""

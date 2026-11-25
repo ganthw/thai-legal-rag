@@ -171,6 +171,10 @@ export function renderResult(c, data) {
     shell.notice.textContent = data.error;
     shell.notice.classList.remove('hidden');
     shell.notice.classList.add(data.stopped ? 'text-on-surface-variant' : 'text-status-error');
+  } else if (data.cut_off) {
+    shell.notice.textContent = t('result.cutOff');
+    shell.notice.classList.remove('hidden');
+    shell.notice.classList.add('text-tertiary');
   }
   c.speed.textContent = (data.tokens_per_sec != null ? data.tokens_per_sec + ' T/s' : 'n/a');
   c.metric.textContent = data[c.metricKey] != null ? data[c.metricKey] + ' s' : '—';

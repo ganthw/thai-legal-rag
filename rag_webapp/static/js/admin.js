@@ -237,7 +237,8 @@ function openDetail(id) {
         + '<span class="font-semibold text-on-surface">' + escapeHtml(NAMES[k]) + '</span>'
         + '<span class="px-2 py-0.5 rounded bg-primary text-on-primary font-code-base text-code-base">' + r.scores[k] + '/5</span></div>'
         + (sources ? '<div class="px-3 py-2 border-b border-outline-variant font-code-base text-code-base text-on-surface-variant">แหล่งอ้างอิง: ' + sources + '</div>' : '')
-        + '<div class="md-body p-3 overflow-y-auto max-h-[50vh] font-body-base text-body-base text-on-surface">' + renderMarkdown(res.response || '') + '</div></div>';
+        + '<div class="md-body p-3 overflow-y-auto max-h-[50vh] font-body-base text-body-base text-on-surface">' + renderMarkdown(res.response || '')
+        + (res.cut_off ? '<p class="mt-3 font-code-base text-code-base text-tertiary">คำตอบนี้ยาวเกินเพดานของโมเดล ส่วนท้ายจึงถูกตัด</p>' : '') + '</div></div>';
     }).join('');
     $('detail-overlay').classList.remove('hidden');
     $('detail-overlay').classList.add('flex');

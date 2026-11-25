@@ -151,5 +151,30 @@ class CitedCandidatesTests(unittest.TestCase):
         self.assertEqual(cited_candidates("q", Ctx, self.index, [("ป.อ.", "341")], k=0), [])
 
 
+class DropUnaskedSectionsTests(unittest.TestCase):
+    def check(self, text, asked, expected):
+        from retrieval.law_citations import drop_unasked_sections
+        self.assertEqual(drop_unasked_sections(text, asked), expected)
+
+    def test_made_up_section_goes_and_the_rest_stays(self):
+        self.check("หมิ่นประมาทตามมาตรา 345 แห่งประมวลกฎหมายอาญาหรือไม่", "โพสต์ว่าร้ายผิดไหม",
+                   "หมิ่นประมาทตามประมวลกฎหมายอาญาหรือไม่")
+        self.check("ผิดตามมาตรา ๓๔๕ วรรคสองหรือไม่", "ผิดไหม", "ผิดหรือไม่")
+        self.check("ป.อ. 345 องค์ประกอบ", "ฉ้อโกง", "ป.อ. องค์ประกอบ")
+
+    def test_asked_section_stays(self):
+        self.check("องค์ประกอบ ป.อ. มาตรา 341", "ป.อ. มาตรา ๓๔๑ คืออะไร", "องค์ประกอบ ป.อ. มาตรา 341")
+        self.check("ผิดมาตรา 341 และ 345 หรือไม่", "ป.อ. 341", "ผิดมาตรา 341 หรือไม่")
+        self.check("มาตราใดบ้างที่เกี่ยวข้อง ฎีกาที่ 52/2567", "ฎีกาที่ 52/2567", "มาตราใดบ้างที่เกี่ยวข้อง ฎีกาที่ 52/2567")
+
+
+class NormalizeLawNamesTests(unittest.TestCase):
+    def test_spellings_of_one_law_come_out_alike(self):
+        from retrieval.law_citations import normalize_law_names
+        alike = {"".join(normalize_law_names(t).split()) for t in
+                 ("ตามประมวลกฎหมายแพ่งและพาณิชย์ มาตรา115", "ตาม ป.พ.พ. ม. ๑๑๕", "ตาม ป.พ.พ. มาตรา 115")}
+        self.assertEqual(len(alike), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

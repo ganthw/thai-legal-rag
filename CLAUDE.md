@@ -68,7 +68,7 @@ src/retrieval/               dense, chunk_dense, sparse, hybrid_fusion, rerank, 
                              headnote ยาว >1500 ตัวอักษร → แบ่งเป็นหลายส่วนซ้อนกัน id `<docid>_0_<k>`; dense ยุบเหลือ 1 ผล/คดี
 src/generation/              generate_answer.py, prompts.py, case_analysis.py (เทียบสำนวนกับฎีกา ข้างล่าง)
 worker/                      RunPod worker ตัวเดียว: query encoder (dense+sparse) + reranker + LLM (vLLM) — ดู deploy/runpod.md
-tests/                       72 tests (client RunPod, OCR, case_analysis, context block, มาตรา, เลขคดี)
+tests/                       76 tests (client RunPod, OCR, case_analysis, context block, มาตรา, เลขคดี)
 data/                        judgment_chunks.jsonl (550,704 chunks ตัดตามโครงสร้างคำพิพากษา), docid_index.json — ไม่อยู่ใน git
 embeddings/                  judgment_chunks_bge-m3-nitibench/ (~5.4GB), doc_sparse_bge-m3-nitibench/doc_sparse.npz (ฝั่ง lexical)
 ```
@@ -87,7 +87,7 @@ server.py        FastAPI (uvicorn ใน main()); route เป็น def ธร�
 chat.py          แชท: LLM router ตัดสินว่าต้องค้นไหม + เขียนคำค้นใหม่; โมดูล router/decompose/hybrid/rerank;
                  LLM ได้บทสรุปย่อของคดีคู่กับ chunk ที่ค้นเจอ; มาตราที่ผู้ใช้ระบุ = เติมผู้สมัครก่อน rerank (ไม่กรอง/ไม่ดันคะแนน);
                  เลขคดีที่ระบุ = ขึ้นอันดับแรกเสมอ (ไม่มีในฐานข้อมูล → บอก LLM ให้แจ้งตามจริง);
-                 record ซ้ำ (เลขคดีเดียวกัน + headnote คล้ายกัน ≥90% — ในฐานมี ~32k คู่) ตัดเหลือตัวเดียว (`drop_repeats`)
+                 record ซ้ำ (เลขคดีเดียวกัน/เลขรวม "1131 - 1132" + headnote คล้ายกัน ≥90% หลังปรับชื่อกฎหมายให้เหมือนกัน) ตัดเหลือตัวเดียว (`drop_repeats`)
 cases.py         สำนวน: ตรวจชนิดไฟล์จากเนื้อไฟล์, อ่าน PDF/DOCX/TXT, สแกน → OCR, chunk + embed เบื้องหลัง,
                  **ลบไฟล์ต้นฉบับทันทีหลังอ่าน** เก็บแค่ข้อความ/chunk/vector
 db.py            SQLite data/app.db: users (PBKDF2), sessions, compare_runs, chats, chat_messages, llm_usage,
@@ -99,7 +99,7 @@ static/js/       ES modules (main.js เป็นทางเข้า; i18n.js 
 static/app.css   CSS ที่ build แล้ว (commit ไว้) — ซอร์สใน frontend/ (Tailwind 3.4.17): แก้แล้ว `npm run build` ในโฟลเดอร์นั้น
 manage_users.py  สร้าง/เปลี่ยนรหัสบัญชี, `admin <ชื่อ> [--off]`; backup_db.py (backup รายวัน); runpod_watchdog.py (ปลุก worker ที่ค้าง)
 requirements.txt / requirements-server.txt   dev / ที่เซิร์ฟเวอร์ติดตั้ง (pin ทุกตัว)
-tests/           unit tests 233 ตัว (~6 วิ, TestClient + db ชั่วคราว, ไม่ใช้ GPU/LLM จริง) + e2e_ui.py (Playwright, รันแยก)
+tests/           unit tests 236 ตัว (~6 วิ, TestClient + db ชั่วคราว, ไม่ใช้ GPU/LLM จริง) + e2e_ui.py (Playwright, รันแยก)
 ```
 
 API หลัก: `/api/auth/*`, `/api/health` (public: db/index/llm/version), `/api/generate{,_naive,_advanced,_modular}`
@@ -107,7 +107,8 @@ API หลัก: `/api/auth/*`, `/api/health` (public: db/index/llm/version), `
 `server.find_cases` ตัวเดียวกับแชท (เลขคดี, มาตรา, ตัด record ซ้ำ, บทสรุปย่อ); Naive = dense ล้วน ตั้งใจไม่แตะ;
 แก้การค้น/prompt ของการ์ด → ขยับ `CARD_PIPELINE_VERSION` ซึ่งติดไปกับผลทุกการ์ด (`pipeline`) และคะแนนวิจัย), `/api/chats/*`, `/api/history/*`,
 `/api/case/<docid>` (คดีเต็ม), `/api/cases/*` (สำนวน: อัปโหลด, ค้น, `POST .../analyze` = เทียบฎีกาแบบ NDJSON) — ทุก /api ยกเว้น
-auth/health/models ต้องล็อกอิน; กด STOP = ปิด stream + ยกเลิกงาน RunPod + บันทึกคำตอบครึ่งเดียว; ทุก LLM call บันทึกลง `llm_usage`
+auth/health/models ต้องล็อกอิน; กด STOP = ปิด stream + ยกเลิกงาน RunPod + บันทึกคำตอบครึ่งเดียว; ทุก LLM call บันทึกลง `llm_usage`;
+คำตอบยาวได้ 2048 token (เพดาน worker) ชนเพดาน = `cut_off` + ป้ายเตือน; คำค้นย่อยจาก decompose ตัดเลขมาตราที่คำถามไม่ได้ระบุ (`drop_unasked_sections`)
 
 **คะแนนวิจัย** (หน้าเทียบ RAG, `static/js/rating.js`): ปุ่ม 0–5 ที่หัวการ์ด (แทน LIVE) → ครบ 4 การ์ด = บันทึกทันทีและล็อก
 (`POST /api/history/<id>/rating`, ครั้งเดียวต่อผลเทียบ, เฉพาะผลที่ทั้ง 4 การ์ดตอบสำเร็จ) — ก่อนให้คะแนนครั้งแรกต้องกดยินยอม

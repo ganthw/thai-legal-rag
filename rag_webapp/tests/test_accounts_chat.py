@@ -403,6 +403,17 @@ class DropRepeatsTests(unittest.TestCase):
         self.assertEqual([c["docid"] for c in chat_mod.drop_repeats(cands, records.get, 5)], ["1", "3", "4"])
         self.assertEqual([c["docid"] for c in chat_mod.drop_repeats(cands, records.get, 2)], ["1", "3"])
 
+    def test_a_law_written_another_way_and_a_joined_number_are_repeats(self):
+        cands = [dict(_hit(d, s), case_number=n) for d, s, n in
+                 (("1", .9, "คำพิพากษาศาลฎีกาที่ 1293/2498"), ("2", .8, "คำพิพากษาศาลฎีกาที่ 1293/2498"),
+                  ("3", .7, "คำพิพากษาศาลฎีกาที่ 1131/2533"), ("4", .6, "คำพิพากษาศาลฎีกาที่ 1131 - 1132/2533"),
+                  ("5", .5, "คำพิพากษาศาลฎีกาที่ 1131/2534"))]
+        land = "สัญญาซื้อขายที่ดินทำกันเองมิได้จดทะเบียนต่อพนักงานเจ้าหน้าที่เป็นโมฆะ"
+        records = {"1": {"short_text": land + "ตามประมวลกฎหมายแพ่งและพาณิชย์ มาตรา115"},
+                   "2": {"short_text": land + "ตาม ป.พ.พ. ม. ๑๑๕"}}
+        records.update({d: {"short_text": "นำพยานบุคคลมาสืบแทนพยานเอกสารได้"} for d in "345"})
+        self.assertEqual([c["docid"] for c in chat_mod.drop_repeats(cands, records.get, 5)], ["1", "3", "5"])
+
     def test_no_headnote_compares_full_text_and_unreadable_records_stay(self):
         cands = [dict(_hit(d, 1 - int(d) / 10), case_number="5/2500") for d in "1234"]
         records = {"1": {"short_text": "", "long_text": "เต็ม"}, "2": {"long_text": "เต็ม"}}

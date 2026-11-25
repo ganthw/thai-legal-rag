@@ -41,5 +41,15 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.docids("1/2500"), [])
 
 
+class CaseNumberKeysTests(unittest.TestCase):
+    def test_joined_and_prefixed_numbers_share_a_key(self):
+        from retrieval.case_numbers import case_number_keys
+        one = case_number_keys("คำพิพากษาศาลฎีกาที่ 1131/2533")
+        self.assertTrue(one & case_number_keys("คำพิพากษาศาลฎีกาที่ 1131 - 1132/2533"))
+        self.assertTrue(one & case_number_keys("คำพิพากษาศาลฎีกาที่ ADMIN 1131/2533"))
+        self.assertFalse(one & case_number_keys("คำพิพากษาศาลฎีกาที่ 1131/2534"))
+        self.assertEqual(case_number_keys(None), set())
+
+
 if __name__ == "__main__":
     unittest.main()
