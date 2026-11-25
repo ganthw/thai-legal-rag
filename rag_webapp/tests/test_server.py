@@ -225,10 +225,7 @@ class HandleGenerateNonragTests(unittest.TestCase):
 class HandleGenerateRagTests(unittest.TestCase):
     """Shared handler behind /api/generate_naive|advanced|modular: request
     validation, retrieval-failure and generation-failure error mapping, and
-    the case_number dedup applied to the 'retrieved' list shown to the user
-    (the corpus has some duplicate-content docs under distinct docids --
-    generation itself still sees the full, undeduped list; only display is
-    deduped)."""
+    and the numbered 'retrieved' list shown to the user."""
 
     @staticmethod
     def _fake_rag(passages, extra=None):
@@ -260,7 +257,9 @@ class HandleGenerateRagTests(unittest.TestCase):
         self.assertEqual(r.status_code, 502)
 
     @patch("server.ollama_generate")
-    def test_dedups_by_case_number(self, mock_gen):
+    def test_sources_carry_the_prompt_number(self, mock_gen):
+        # The page matches an answer's [n] to a source by `n`: every passage in the
+        # prompt is listed, also a case number the corpus holds twice.
         mock_gen.return_value = {"response": "answer"}
         passages = [
             {"case_number": "1/2500", "year": 2500, "score": 0.9},
@@ -269,7 +268,8 @@ class HandleGenerateRagTests(unittest.TestCase):
         ]
         r = self._post(self._fake_rag(passages), {"model": "m", "prompt": "q"})
         self.assertEqual(r.status_code, 200)
-        self.assertEqual([x["case_number"] for x in r.json()["retrieved"]], ["1/2500", "2/2510"])
+        self.assertEqual([(x["n"], x["case_number"]) for x in r.json()["retrieved"]],
+                         [(1, "1/2500"), (2, "1/2500"), (3, "2/2510")])
 
     @patch("server.ollama_generate")
     def test_retrieved_carries_docid_and_matched_text(self, mock_gen):

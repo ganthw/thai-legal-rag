@@ -2,7 +2,7 @@
 // the server summarizes the case map-reduce style, searches the judgments with
 // its issues, and streams the comparison. The latest analysis is saved per case
 // and shown again when the case is opened.
-import { t, escapeHtml as esc, renderMarkdown } from './util.js';
+import { t, escapeHtml as esc, renderMarkdown, linkCitations } from './util.js';
 import { reportUnauthorized } from './api.js';
 import { chatModelSelect } from './status.js';
 import { openCase as openJudgment } from './case-viewer.js';
@@ -109,6 +109,15 @@ function render() {
       + '<p class="font-body-sm text-body-sm text-on-surface-variant">' + esc(t('cases.disclaimer')) + '</p>';
   }
   outEl.innerHTML = html;
+  var answer = outEl.querySelector('[data-analysis-answer]');
+  if (answer) linkAnswer(answer, meta);
+}
+
+// An analysis never repeats a case number, so the position is the number
+// also in the ones saved before sources carried `n`.
+function linkAnswer(el, meta) {
+  var numbered = (meta.retrieved || []).map(function (r, i) { return Object.assign({}, r, { n: i + 1 }); });
+  linkCitations(el, numbered, openJudgment);
 }
 
 outEl.addEventListener('click', function (e) {
@@ -122,7 +131,9 @@ var paintPending = false;
 function paintAnswer() {
   paintPending = false;
   var el = outEl.querySelector('[data-analysis-answer]');
-  if (el && shown) el.innerHTML = renderMarkdown(shown.content); else render();
+  if (!el || !shown) { render(); return; }
+  el.innerHTML = renderMarkdown(shown.content);
+  linkAnswer(el, shown.meta || {});
 }
 
 function analyze() {

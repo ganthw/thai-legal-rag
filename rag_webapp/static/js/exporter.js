@@ -1,5 +1,5 @@
 // Export of the run on screen, as Markdown or JSON.
-import { t, formatTime } from './util.js';
+import { t, formatTime, sourceNumber } from './util.js';
 import { cards, CARD_KEYS, sourceKey } from './cards.js';
 import { describeFilters } from './filters.js';
 
@@ -91,7 +91,7 @@ function toMarkdown(run) {
     if (d.retrieved) {
       out.push('**' + t('md.sources', { n: d.retrieved.length }) + '**', '');
       d.retrieved.forEach(function (r) {
-        out.push('- ' + r.case_number + ' (' + r.year + ')' + (r.docid ? ' · docid ' + r.docid : '') + ' — score ' + Number(r.score).toFixed(3));
+        out.push('- ' + sourceNumber(r) + r.case_number + ' (' + r.year + ')' + (r.docid ? ' · docid ' + r.docid : '') + ' — score ' + Number(r.score).toFixed(3));
       });
       out.push('');
     }

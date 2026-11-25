@@ -1,6 +1,6 @@
 // Chat page: one conversation at a time with the modular RAG in chat.py.
 // Chats and messages live in the account's database behind /api/chats.
-import { t, escapeHtml as esc, renderMarkdown, copyText } from './util.js';
+import { t, escapeHtml as esc, renderMarkdown, linkCitations, sourceNumber, copyText } from './util.js';
 import { api } from './api.js';
 import { openCase } from './case-viewer.js';
 import { checkStatus, chatModelSelect } from './status.js';
@@ -295,7 +295,7 @@ function sourcesHtml(list) {
   if (!list) return '';
   if (!list.length) return stepHtml('search_off', esc(t('chat.noCases')));
   return stepHtml('gavel', esc(t('chat.cases', { n: list.length })) + list.map(function (r, i) {
-    var label = esc(r.case_number) + ' (' + esc(r.year) + ')';
+    var label = sourceNumber(r) + esc(r.case_number) + ' (' + esc(r.year) + ')';
     return r.docid
       ? '<button type="button" data-src-idx="' + i + '" class="text-primary underline underline-offset-2 hover:opacity-80">' + label + '</button>'
       : label;
@@ -316,6 +316,7 @@ function renderAssistant(block, msg, userText) {
     + (meta.retrieved ? sourcesHtml(meta.retrieved) : '');
   if (sources) bindSources(block, sources);
   block.answer.innerHTML = msg.content ? renderMarkdown(msg.content) : '';
+  linkCitations(block.answer, sources, openCase);
   if (meta.error) {
     block.notice.textContent = meta.error;
     block.notice.classList.remove('hidden');
@@ -446,6 +447,7 @@ function streamReply(chat, text, model, mods, filters) {
     paintPending = false;
     var follow = nearBottom();
     block.answer.innerHTML = renderMarkdown(answer);
+    linkCitations(block.answer, live.retrieved, openCase);
     if (follow) scrollEl.scrollTop = scrollEl.scrollHeight;
   }
 

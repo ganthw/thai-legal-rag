@@ -1,6 +1,6 @@
 // The four comparison cards: streaming one answer each, sources with the
 // cross-card overlap, and rendering finished / history results.
-import { t, escapeHtml, renderMarkdown, copyText } from './util.js';
+import { t, escapeHtml, renderMarkdown, linkCitations, sourceNumber, copyText } from './util.js';
 import { reportUnauthorized } from './api.js';
 import { openCase } from './case-viewer.js';
 
@@ -114,12 +114,12 @@ function renderShell(c, data, streaming) {
     html += '<div class="mb-3 pb-3 border-b border-outline-variant text-code-base font-code-base text-on-surface-variant">'
       + '<div class="mb-1">' + escapeHtml(t('result.sources', { n: data.retrieved.length })) + '<span data-shared-count></span>:</div>'
       + data.retrieved.map(function (r, i) {
-          var label = escapeHtml(r.case_number) + ' (' + escapeHtml(r.year) + ')';
+          var label = sourceNumber(r) + escapeHtml(r.case_number) + ' (' + escapeHtml(r.year) + ')';
           // History entries saved before docid existed stay plain text.
           if (r.docid) {
             label = '<button type="button" data-case-idx="' + i + '" class="text-primary underline underline-offset-2 hover:opacity-80 text-left">' + label + '</button>';
           }
-          return '<div data-src-key="' + escapeHtml(sourceKey(r)) + '">&bull; ' + label + ' — score ' + Number(r.score).toFixed(3)
+          return '<div data-src-key="' + escapeHtml(sourceKey(r)) + '">' + (r.n ? '' : '&bull; ') + label + ' — score ' + Number(r.score).toFixed(3)
             + '<span data-overlap></span></div>';
         }).join('')
       + '</div>';
@@ -166,6 +166,7 @@ export function renderResult(c, data) {
   }
   var shell = renderShell(c, data, false);
   shell.md.innerHTML = renderMarkdown(data.response);
+  linkCitations(shell.md, data.retrieved, openCase);
   if (data.error) {
     shell.notice.textContent = data.error;
     shell.notice.classList.remove('hidden');
@@ -200,6 +201,7 @@ export function runCard(c, model, prompt, signal, filters) {
     if (!shell) return;
     var followBottom = c.body.scrollHeight - c.body.scrollTop - c.body.clientHeight < 40;
     shell.md.innerHTML = renderMarkdown(text);
+    linkCitations(shell.md, meta && meta.retrieved, openCase);
     if (followBottom) c.body.scrollTop = c.body.scrollHeight;
   }
 

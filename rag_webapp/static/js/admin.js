@@ -231,7 +231,7 @@ function openDetail(id) {
     $('detail-subtitle').textContent = dateTime(r.created_at) + ' · ' + (r.username || '—') + ' · ' + r.model + ' · เกณฑ์ v' + r.rubric_version;
     $('detail-body').innerHTML = data.keys.map(function (k) {
       var res = (r.results || {})[k] || {};
-      var sources = (res.retrieved || []).map(function (x) { return escapeHtml(x.case_number) + ' (' + escapeHtml(x.year) + ')'; }).join(', ');
+      var sources = (res.retrieved || []).map(function (x) { return (x.n ? '[' + x.n + '] ' : '') + escapeHtml(x.case_number) + ' (' + escapeHtml(x.year) + ')'; }).join(', ');
       return '<div class="rounded-xl border border-outline-variant flex flex-col min-h-0">'
         + '<div class="px-3 py-2 border-b border-outline-variant flex items-center justify-between gap-2">'
         + '<span class="font-semibold text-on-surface">' + escapeHtml(NAMES[k]) + '</span>'

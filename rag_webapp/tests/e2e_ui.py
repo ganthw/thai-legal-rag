@@ -54,7 +54,7 @@ class FakeStream:
 
     def __init__(self, prompt):
         slow = SLOW_QUESTION in prompt
-        words = ["คำตอบ", "จำลอง", " ตาม", "คำพิพากษา", " [1]"] * (12 if slow else 1)
+        words = ["คำตอบ", "จำลอง", " ตาม", "คำพิพากษา", " [1]", " และ [2, 9]"] * (12 if slow else 1)
         self.lines = [json.dumps({"response": w}).encode() + b"\n" for w in words]
         self.lines.append(json.dumps({"done": True, "eval_count": len(words), "eval_duration": 10**9,
                                       "prompt_eval_count": 100}).encode() + b"\n")
@@ -224,6 +224,14 @@ def walk(page, shots):
     run.shot("case-viewer")
     p.click("#case-close")
     expect(p.locator("#case-overlay")).to_be_hidden()
+    # the answer's [n] opens source n; a number no source has stays text
+    expect(p.locator("#chat-messages [data-src-idx]").nth(1)).to_contain_text("[2] ")
+    expect(p.locator("#chat-messages [data-cite]")).to_have_count(2)
+    expect(p.locator("#chat-messages")).to_contain_text("[2, 9]")
+    p.locator('#chat-messages [data-cite="2"]').click()
+    expect(p.locator("#case-title")).to_have_text("คำพิพากษาศาลฎีกาที่ 101/2560")
+    p.click("#case-close")
+    print("  ok  citations open their source (chat)")
 
     # ---- comparison dashboard
     p.locator('#sidenav [data-mode-tab="compare"]').click()
@@ -245,7 +253,12 @@ def walk(page, shots):
     expect(p.locator("#export-bar")).to_be_visible(timeout=15000)
     for key in ("nonrag", "naiverag", "advrag", "modrag"):
         expect(p.locator(f"#card-{key}-body")).to_contain_text("คำตอบจำลอง")
-    expect(p.locator("#card-naiverag-body")).to_contain_text("100/2560")
+    expect(p.locator("#card-naiverag-body")).to_contain_text("[1] คำพิพากษาศาลฎีกาที่ 100/2560")
+    expect(p.locator("#card-nonrag-body [data-cite]")).to_have_count(0)  # no sources to open
+    expect(p.locator("#card-advrag-body [data-cite]")).to_have_count(2)
+    p.locator('#card-advrag-body [data-cite="2"]').click()
+    expect(p.locator("#case-title")).to_have_text("คำพิพากษาศาลฎีกาที่ 101/2560")
+    p.click("#case-close")
     expect(p.locator("#history-list [data-history-id]")).to_have_count(1)
     run.shot("compare-results")
 
@@ -457,6 +470,7 @@ def walk(page, shots):
     expect(p.locator("#case-analysis")).to_contain_text(CASE_SUMMARY["issues"][0])
     expect(p.locator("#case-analysis [data-precedent]")).to_have_count(server.CASE_ANALYSIS_TOP_K)
     expect(p.locator("#case-analysis [data-analysis-answer]")).to_contain_text("คำตอบจำลอง")
+    expect(p.locator("#case-analysis [data-analysis-answer] [data-cite]").first).to_be_visible()
     expect(p.locator("#case-analysis")).to_contain_text("ไม่ใช่ความเห็นทางกฎหมาย")
     expect(p.locator("#case-analyze-btn")).to_contain_text("วิเคราะห์ใหม่")
     expect(p.locator("#case-analysis-stale")).to_be_hidden()

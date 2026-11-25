@@ -475,21 +475,15 @@ NO_FILTERS = {"top_k": None, "year_from": None, "year_to": None}
 
 
 def display_sources(passages):
-    """The sources list shown to the user. Deduped by case_number for display
-    only -- the corpus has some duplicate-content docs under distinct docids,
-    which otherwise shows the same case_number more than once. Generation
-    still sees the full, undeduped ranked list, matching rag_pipeline's own
-    methodology. docid opens the case viewer (/api/case/<docid>); text is the
-    chunk that matched, shown there as "why this case was retrieved"."""
-    seen = set()
-    out = []
-    for p in passages:
-        if p["case_number"] in seen:
-            continue
-        seen.add(p["case_number"])
-        out.append({"case_number": p["case_number"], "year": p["year"], "score": round(p["score"], 4),
-                    "docid": p.get("docid"), "text": p.get("text", "")})
-    return out
+    """The sources list shown to the user: one row per passage the LLM was
+    given, in the same order. `n` is the [n] the passage has in the prompt, so
+    the page can tell which case an answer's [n] is -- never drop or reorder
+    rows here (results saved up to v2.1.0 have no `n`: rows of a repeated case
+    number were hidden, so their position doesn't give the number). docid
+    opens the case viewer (/api/case/<docid>); text is the chunk that matched,
+    shown there as "why this case was retrieved"."""
+    return [{"n": n, "case_number": p["case_number"], "year": p["year"], "score": round(p["score"], 4),
+             "docid": p.get("docid"), "text": p.get("text", "")} for n, p in enumerate(passages, 1)]
 
 
 class RetrievalModels:
