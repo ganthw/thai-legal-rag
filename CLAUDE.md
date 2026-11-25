@@ -99,11 +99,13 @@ static/js/       ES modules (main.js เป็นทางเข้า; i18n.js 
 static/app.css   CSS ที่ build แล้ว (commit ไว้) — ซอร์สใน frontend/ (Tailwind 3.4.17): แก้แล้ว `npm run build` ในโฟลเดอร์นั้น
 manage_users.py  สร้าง/เปลี่ยนรหัสบัญชี, `admin <ชื่อ> [--off]`; backup_db.py (backup รายวัน); runpod_watchdog.py (ปลุก worker ที่ค้าง)
 requirements.txt / requirements-server.txt   dev / ที่เซิร์ฟเวอร์ติดตั้ง (pin ทุกตัว)
-tests/           unit tests 231 ตัว (~6 วิ, TestClient + db ชั่วคราว, ไม่ใช้ GPU/LLM จริง) + e2e_ui.py (Playwright, รันแยก)
+tests/           unit tests 233 ตัว (~6 วิ, TestClient + db ชั่วคราว, ไม่ใช้ GPU/LLM จริง) + e2e_ui.py (Playwright, รันแยก)
 ```
 
 API หลัก: `/api/auth/*`, `/api/health` (public: db/index/llm/version), `/api/generate{,_naive,_advanced,_modular}`
-(การ์ด 4 ใบ, รับ `filters: {top_k 1-10, year_from, year_to}`, `"stream": true` = NDJSON), `/api/chats/*`, `/api/history/*`,
+(การ์ด 4 ใบ, รับ `filters: {top_k 1-10, year_from, year_to}`, `"stream": true` = NDJSON — Advanced/Modular ค้นผ่าน
+`server.find_cases` ตัวเดียวกับแชท (เลขคดี, มาตรา, ตัด record ซ้ำ, บทสรุปย่อ); Naive = dense ล้วน ตั้งใจไม่แตะ;
+แก้การค้น/prompt ของการ์ด → ขยับ `CARD_PIPELINE_VERSION` ซึ่งติดไปกับผลทุกการ์ด (`pipeline`) และคะแนนวิจัย), `/api/chats/*`, `/api/history/*`,
 `/api/case/<docid>` (คดีเต็ม), `/api/cases/*` (สำนวน: อัปโหลด, ค้น, `POST .../analyze` = เทียบฎีกาแบบ NDJSON) — ทุก /api ยกเว้น
 auth/health/models ต้องล็อกอิน; กด STOP = ปิด stream + ยกเลิกงาน RunPod + บันทึกคำตอบครึ่งเดียว; ทุก LLM call บันทึกลง `llm_usage`
 

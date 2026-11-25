@@ -374,41 +374,70 @@ class RagFilterPlumbingTests(unittest.TestCase):
             server.NaiveRag().retrieve_and_build_prompt("q", "m", server.NO_FILTERS)
             self.assertEqual(search.call_args.kwargs, {"k": server.NaiveRag.DEFAULT_TOP_K, "year_range": None})
 
-    def test_advanced_overrides_top_k_without_mutating_preset(self):
-        from rag_modules import ModuleConfig
-        retrieve = MagicMock(return_value=self._passages(20))
-        pipeline = _fake_module(retrieve=retrieve, generate_passages=lambda c, cfg: c[:cfg.top_k])
-        rag = server.AdvancedRag()
-        rag._cfg = ModuleConfig(name="advanced_rag", chunking=True, hybrid=True, rerank=True, top_k=10)
-        rag._format_context_block = lambda passages: str(len(passages))
-        rag._prompt_template = "{context_block}|{question}"
-        with patch.object(rag, "_ensure_pipeline"), patch.dict(sys.modules, {"pipeline": pipeline}):
-            _, passages, _ = rag.retrieve_and_build_prompt("q", "m", {"top_k": 3, "year_from": None, "year_to": 2500})
-            self.assertEqual(len(passages), 3)
-            self.assertEqual(retrieve.call_args.kwargs, {"year_range": (None, 2500)})
-            self.assertEqual(rag._cfg.top_k, 10)  # the shared preset is untouched
-            _, passages, _ = rag.retrieve_and_build_prompt("q", "m", server.NO_FILTERS)
-            self.assertEqual(len(passages), 10)
 
-    def test_modular_passes_year_range_per_sub_query_and_caps_final_k(self):
-        from rag_modules import ModuleConfig
-        hybrid = MagicMock(side_effect=lambda *a, **kw: self._passages(8))
-        modules = {"retrieval.hybrid_fusion": _fake_module(hybrid_retrieve=hybrid),
-                   "retrieval.rerank": _fake_module(rerank_candidates=lambda q, c, r: c)}
+def _hit(docid, score, number=None):
+    return {"docid": docid, "case_number": number or f"{docid}/2560", "year": 2560, "law": "", "text": "t",
+            "section": "facts", "score": score}
+
+
+@patch("chat.named_cases")
+@patch("chat.retrieve")
+class CardSearchTests(unittest.TestCase):
+    """Advanced and Modular search the way the chat does (server.find_cases):
+    chat.retrieve with hybrid+rerank, the question's มาตรา and case numbers,
+    repeated records dropped, headnotes in the prompt. Retrieval itself and
+    the judgment files are mocked."""
+
+    def setUp(self):
+        records = {str(i): {"short_text": f"หลักกฎหมายคดี {i}"} for i in range(20)}
+        records["2"] = records["1"]  # docid 2 = docid 1 typed twice (same number in test_drops_repeats)
+        get = patch.object(server.case_store, "get", side_effect=records.get)
+        get.start()
+        self.addCleanup(get.stop)
+
+    def test_advanced_top_k_year_range_and_headnotes(self, retrieve, named):
+        retrieve.return_value = [_hit(str(i), 1.0 - i / 100) for i in range(15)]
+        prompt, passages, extra = server.AdvancedRag().retrieve_and_build_prompt(
+            "q", "m", {"top_k": 3, "year_from": None, "year_to": 2500})
+        self.assertEqual(len(passages), 3)
+        self.assertEqual(retrieve.call_args.args[:4], (["q"], server.HYBRID_RERANK, 3 + server.chat_mod.REPEAT_SLACK,
+                                                       (None, 2500)))
+        self.assertEqual(retrieve.call_args.kwargs, {"citations": []})
+        self.assertIn("บทสรุปย่อของคดี: หลักกฎหมายคดี 0", prompt)
+        self.assertIn("ส่วนที่ค้นเจอ (คำฟ้องและคำให้การ): t", prompt)
+        self.assertEqual(extra, {})
+        named.assert_not_called()
+        _, passages, _ = server.AdvancedRag().retrieve_and_build_prompt("q", "m", server.NO_FILTERS)
+        self.assertEqual(len(passages), server.AdvancedRag.DEFAULT_TOP_K)
+
+    def test_drops_repeats(self, retrieve, named):
+        retrieve.return_value = [_hit("1", 0.9, "5/2560"), _hit("2", 0.8, "5/2560"), _hit("3", 0.7), _hit("4", 0.6)]
+        _, passages, _ = server.AdvancedRag().retrieve_and_build_prompt("q", "m", dict(server.NO_FILTERS, top_k=3))
+        self.assertEqual([p["docid"] for p in passages], ["1", "3", "4"])
+
+    def test_named_case_first_and_missing_one_told(self, retrieve, named):
+        retrieve.return_value = [_hit("3", 0.9), _hit("4", 0.8)]
+        named.return_value = ([dict(_hit("7", 1.0, "52/2567"), named=True)], ["1/2500"])
+        question = "ฎีกาที่ 52/2567 กับ ฎ.1/2500 ต่างกันอย่างไร"
+        prompt, passages, extra = server.AdvancedRag().retrieve_and_build_prompt(question, "m", server.NO_FILTERS)
+        self.assertEqual([p["docid"] for p in passages], ["7", "3", "4"])
+        self.assertEqual(named.call_args.args[:2], (["52/2567", "1/2500"], question))
+        self.assertEqual(extra["missing_cases"], ["1/2500"])
+        self.assertIn("ไม่พบ คำพิพากษาศาลฎีกาที่ 1/2500 ในฐานข้อมูล", prompt)
+
+    def test_modular_sub_queries_keep_the_section(self, retrieve, named):
+        retrieve.return_value = [_hit(str(i), 1.0 - i / 100) for i in range(8)]
         rag = server.ModularRag()
-        rag._cfg = ModuleConfig(name="modular_rag", chunking=True, hybrid=True, rerank=True,
-                                rerank_pool_size=server.MODULAR_RERANK_POOL, top_k=server.MODULAR_FINAL_K)
-        rag._ctx = MagicMock()
-        rag._format_context_block = lambda passages: str(len(passages))
-        rag._prompt_template = "{context_block}|{question}"
-        with patch.object(rag, "_ensure_pipeline"), patch.object(rag, "_decompose", return_value=["a", "b"]), \
-                patch.dict(sys.modules, modules):
-            _, passages, extra = rag.retrieve_and_build_prompt("q", "m", {"top_k": 6, "year_from": 2560, "year_to": None})
-            self.assertEqual(len(passages), 6)
-            self.assertEqual(hybrid.call_count, 2)
-            self.assertTrue(all(c.kwargs["year_range"] == (2560, None) for c in hybrid.call_args_list))
-            _, passages, _ = rag.retrieve_and_build_prompt("q", "m", server.NO_FILTERS)
-            self.assertEqual(len(passages), server.MODULAR_FINAL_K)
+        with patch.object(rag, "_decompose", return_value=["หลอกขายของ", "ป.อ. มาตรา 341 องค์ประกอบ"]):
+            _, passages, extra = rag.retrieve_and_build_prompt("ขายของแล้วไม่ส่ง ผิด ป.อ. มาตรา 341 ไหม", "m",
+                                                               {"top_k": None, "year_from": 2560, "year_to": None})
+        self.assertEqual(len(passages), server.MODULAR_FINAL_K)
+        self.assertEqual(retrieve.call_args.args[0], ["หลอกขายของ ป.อ. มาตรา 341", "ป.อ. มาตรา 341 องค์ประกอบ"])
+        self.assertEqual(retrieve.call_args.args[3], (2560, None))
+        self.assertEqual(retrieve.call_args.kwargs, {"citations": [("ป.อ.", "341")]})
+        self.assertEqual(extra["sub_queries"], ["หลอกขายของ", "ป.อ. มาตรา 341 องค์ประกอบ"])
+        self.assertEqual(extra["search_queries"], ["หลอกขายของ ป.อ. มาตรา 341", "ป.อ. มาตรา 341 องค์ประกอบ"])
+        self.assertEqual(extra["citations"], [("ป.อ.", "341")])
 
 
 class DoGetRoutingTests(unittest.TestCase):

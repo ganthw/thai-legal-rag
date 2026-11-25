@@ -22,6 +22,23 @@ GENERATION_SYSTEM_PROMPT = """คุณเป็นผู้ช่วยด้�
 
 ตอบเป็นภาษาไทย กระชับ ชัดเจน และระบุหมายเลขเอกสารอ้างอิง [1],[2],... ประกอบทุกข้อความที่มาจากเอกสาร"""
 
+# GENERATION_SYSTEM_PROMPT for a context block whose cases carry their
+# headnote (format_context_block with `short_text`: the webapp's Advanced and
+# Modular cards) -- the same rules plus what the two parts of a case are.
+# {notes}: system notes such as case numbers not in the corpus, or "".
+GENERATION_WITH_HEADNOTE_PROMPT = """คุณเป็นผู้ช่วยด้านกฎหมายไทย ตอบคำถามโดยอ้างอิงจากคำพิพากษาศาลฎีกาที่ให้มาเท่านั้น
+ห้ามอ้างอิงมาตรากฎหมายหรือคำพิพากษาที่ไม่ปรากฏในเอกสารอ้างอิงด้านล่าง
+หากเอกสารที่ให้มาไม่เพียงพอต่อการตอบคำถาม ให้ระบุตรงๆ ว่า "ข้อมูลที่มีไม่เพียงพอ"
+แต่ละคดีอาจมี "บทสรุปย่อของคดี" (หลักที่ศาลวินิจฉัยทั้งคดี) และ "ส่วนที่ค้นเจอ" (ตอนหนึ่งของคำพิพากษาฉบับเต็ม)
+ใช้บทสรุปย่อเพื่อเข้าใจว่าคดีนั้นเรื่องอะไรและศาลตัดสินว่าอย่างไร ใช้ส่วนที่ค้นเจอสำหรับรายละเอียดที่คำถามถาม
+
+เอกสารอ้างอิง:
+{context_block}
+
+{notes}คำถาม: {question}
+
+ตอบเป็นภาษาไทย กระชับ ชัดเจน และระบุหมายเลขเอกสารอ้างอิง [1],[2],... ประกอบทุกข้อความที่มาจากเอกสาร"""
+
 
 HEADNOTE_CHARS = 3000  # ~98.7% of headnotes fit whole (1,424 of 113,215 are longer; the longest ~20k chars)
 

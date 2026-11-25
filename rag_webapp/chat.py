@@ -30,7 +30,7 @@ MODULE_KEYS = ("router", "decompose", "hybrid", "rerank")
 DEFAULT_MODULES = {"router": True, "decompose": True, "hybrid": True, "rerank": True}
 DEFAULT_TOP_K = 5
 SINGLE_QUERY_RERANK_POOL = 40   # Advanced RAG's pool
-MULTI_QUERY_RERANK_POOL = 20    # Modular RAG's per-sub-query pool (server.MODULAR_RERANK_POOL)
+MULTI_QUERY_RERANK_POOL = 20    # per sub-query: a rerank pass runs once per sub-query, so a lighter pool each
 REPEAT_SLACK = 5                # extra results fetched so dropped repeats can be replaced (drop_repeats)
 REPEAT_SIMILARITY = 0.9         # headnotes this alike (same case number) = one judgment stored twice
 REPEAT_COMPARE_CHARS = 1500     # of each headnote, whitespace removed
@@ -323,6 +323,14 @@ MISSING_CASES_NOTE = ("หมายเหตุจากระบบ: ไม่�
                       "และห้ามแต่งเนื้อหาของคดีดังกล่าว\n\n")
 
 
+def missing_cases_note(missing_cases):
+    """The prompt note for case numbers the user named that the corpus
+    doesn't have, or "" (also used by the Advanced/Modular cards)."""
+    if not missing_cases:
+        return ""
+    return MISSING_CASES_NOTE.format(cases=", ".join(f"คำพิพากษาศาลฎีกาที่ {n}" for n in missing_cases))
+
+
 def build_prompt(message, history, passages, searched, missing_cases=None):
     """Generation prompt. `passages` may come from this turn's search or
     (searched=False) be carried over from an earlier one. missing_cases:
@@ -334,9 +342,7 @@ def build_prompt(message, history, passages, searched, missing_cases=None):
     else:
         context_section = ""
         instructions = NO_CONTEXT_INSTRUCTIONS
-    if missing_cases:
-        context_section += MISSING_CASES_NOTE.format(
-            cases=", ".join(f"คำพิพากษาศาลฎีกาที่ {n}" for n in missing_cases))
+    context_section += missing_cases_note(missing_cases)
     return CHAT_PROMPT.format(instructions=instructions, history=format_history(history),
                               context_section=context_section, message=message)
 
