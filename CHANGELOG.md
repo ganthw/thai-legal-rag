@@ -3,6 +3,15 @@
 เวอร์ชันของเว็บ Thai Legal RAG (ตาม semver: MAJOR.MINOR.PATCH)
 แต่ละเวอร์ชันที่ปล่อยใช้มี commit "Release version X.Y.Z" + git tag `vX.Y.Z`
 
+## 2.2.2 — 2026-12-09
+
+- **เปลี่ยนชื่อการ์ดที่ 4 "Modular RAG" → "Advanced RAG + Decomposition"** ให้ตรงนิยามของ Gao et al. (การ์ดนี้ทำงานเป็นเส้นตรง:
+  แยกประเด็น → hybrid + rerank ทีละประเด็น → รวม top-3 → ตอบ ไม่มี routing/loop; การแยกประเด็นคือ query transformation ในขั้น
+  pre-retrieval ของ Advanced RAG) — การทำงานไม่เปลี่ยน, `pipeline` ยังเป็น "3"; เปลี่ยนทั้งหัวการ์ด ป้ายสั้น (`Mod` → `Adv+D`),
+  ปุ่ม preset ในแชท ข้อความตัวกรอง (TH/EN) และหน้ารายงานผลวิจัย (กราฟแบ่งชื่อยาวเป็น 2 บรรทัด)
+- key ภายใน `mod`, endpoint `/api/generate_modular`, ชื่อ task `compare_modular` ใน `llm_usage` และคะแนนวิจัยเดิมคงเดิม
+  (label ใหม่ไม่ทำให้การ์ดนี้ไปนับปนกับ `compare_advanced`)
+
 ## 2.2.1 — 2026-11-26
 
 - **คำตอบไม่ขาดกลางทาง**: เพดานคำตอบ 768 → 2048 token (ทดลองเดิมขาด 8 จาก 16 ใบ; หลังแก้ 0 จาก 16 บน RunPod); ถ้ายังชนเพดาน
