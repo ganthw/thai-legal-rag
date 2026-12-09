@@ -13,7 +13,7 @@ export var cards = {
   adv: { prefix: 'card-advrag', endpoint: '/api/generate_advanced', rag: true, metricKey: 'retrieval_elapsed_sec',
     noteKey: 'card.adv.note', short: 'Adv', title: 'Advanced RAG' },
   mod: { prefix: 'card-modrag', endpoint: '/api/generate_modular', rag: true, metricKey: 'retrieval_elapsed_sec',
-    noteKey: 'card.mod.note', short: 'Mod', title: 'Modular RAG' },
+    noteKey: 'card.mod.note', short: 'Adv+D', title: 'Advanced RAG + Decomposition' },
 };
 export var CARD_KEYS = Object.keys(cards);
 CARD_KEYS.forEach(function (k) {

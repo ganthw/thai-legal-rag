@@ -1,4 +1,4 @@
-// Chat page: one conversation at a time with the modular RAG in chat.py.
+// Chat page: one conversation at a time with the RAG in chat.py (router + switchable modules).
 // Chats and messages live in the account's database behind /api/chats.
 import { t, escapeHtml as esc, renderMarkdown, linkCitations, sourceNumber, copyText } from './util.js';
 import { api } from './api.js';
@@ -24,7 +24,7 @@ var PRESETS = {
   advanced: { decompose: false, hybrid: true, rerank: true },
   modular: { decompose: true, hybrid: true, rerank: true },
 };
-var PRESET_NAMES = { naive: 'Naive', advanced: 'Advanced', modular: 'Modular' };
+var PRESET_NAMES = { naive: 'Naive', advanced: 'Advanced', modular: 'Advanced + Decomposition' };
 var EXAMPLES = [
   'สวัสดีครับ คุณช่วยอะไรได้บ้าง',
   'ครอบครองที่ดินของคนอื่นนานเท่าไรจึงจะได้กรรมสิทธิ์',

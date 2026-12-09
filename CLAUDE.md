@@ -103,7 +103,8 @@ tests/           unit tests 236 ตัว (~6 วิ, TestClient + db ชั่�
 ```
 
 API หลัก: `/api/auth/*`, `/api/health` (public: db/index/llm/version), `/api/generate{,_naive,_advanced,_modular}`
-(การ์ด 4 ใบ, รับ `filters: {top_k 1-10, year_from, year_to}`, `"stream": true` = NDJSON — Advanced/Modular ค้นผ่าน
+(การ์ด 4 ใบ: Non RAG / Naive / Advanced / **Advanced RAG + Decomposition** — ชื่อเดิม "Modular RAG" เปลี่ยนแค่ชื่อที่แสดงใน v2.2.2,
+key `mod`/endpoint/`compare_modular` คงเดิม; รับ `filters: {top_k 1-10, year_from, year_to}`, `"stream": true` = NDJSON — การ์ด 3–4 ค้นผ่าน
 `server.find_cases` ตัวเดียวกับแชท (เลขคดี, มาตรา, ตัด record ซ้ำ, บทสรุปย่อ); Naive = dense ล้วน ตั้งใจไม่แตะ;
 แก้การค้น/prompt ของการ์ด → ขยับ `CARD_PIPELINE_VERSION` ซึ่งติดไปกับผลทุกการ์ด (`pipeline`) และคะแนนวิจัย), `/api/chats/*`, `/api/history/*`,
 `/api/case/<docid>` (คดีเต็ม), `/api/cases/*` (สำนวน: อัปโหลด, ค้น, `POST .../analyze` = เทียบฎีกาแบบ NDJSON) — ทุก /api ยกเว้น

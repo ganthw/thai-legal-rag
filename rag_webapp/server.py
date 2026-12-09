@@ -11,7 +11,8 @@ Web server for the CBR-Chatbot webui (FastAPI, run by uvicorn).
   instead of re-implementing retrieval from scratch.
 - /api/generate_advanced wires up "Advanced RAG"
   (chunking + hybrid sparse/dense fusion + cross-encoder reranking, top_k=10).
-- /api/generate_modular wires up "Modular RAG": LLM query *decomposition*
+- /api/generate_modular wires up "Advanced RAG + Decomposition" (called
+  "Modular RAG" up to v2.2.1): LLM query *decomposition*
   (not rag_pipeline's query_rewrite paraphrasing module) -- splits the question into
   sub-issues, runs hybrid+rerank independently per sub-issue, then keeps
   only the global top-3 highest-reranked passages across all sub-issues for
@@ -729,7 +730,7 @@ MODULAR_FINAL_K = 3  # "รวมกันเฉพาะอันที่ไ�
 
 
 class ModularRag:
-    """'Modular RAG' card: LLM *decomposes* the question into sub-issues
+    """'Advanced RAG + Decomposition' card (was 'Modular RAG'): LLM *decomposes* the question into sub-issues
     (distinct facets to search for, not the query_rewrite paraphrasing module),
     each sub-issue runs through the same hybrid+rerank retrieval as
     AdvancedRag independently (a lighter rerank pool each when there are
@@ -1875,20 +1876,22 @@ def generate_nonrag(user=Depends(llm_quota), body=Depends(json_object)):
 
 @app.post("/api/generate_naive")
 def generate_naive(user=Depends(llm_quota), body=Depends(json_object)):
-    return generate_rag(naive_rag, "Naive RAG", user, body)
+    return generate_rag(naive_rag, "Naive RAG", "compare_naive", user, body)
 
 
 @app.post("/api/generate_advanced")
 def generate_advanced(user=Depends(llm_quota), body=Depends(json_object)):
-    return generate_rag(advanced_rag, "Advanced RAG", user, body)
+    return generate_rag(advanced_rag, "Advanced RAG", "compare_advanced", user, body)
 
 
 @app.post("/api/generate_modular")
 def generate_modular(user=Depends(llm_quota), body=Depends(json_object)):
-    return generate_rag(modular_rag, "Modular RAG", user, body)
+    # shown as "Advanced RAG + Decomposition" since v2.2.2 (it was called Modular RAG);
+    # the key, endpoint and llm_usage source keep the old name
+    return generate_rag(modular_rag, "Advanced RAG + Decomposition", "compare_modular", user, body)
 
 
-def generate_rag(rag, label, user, body):
+def generate_rag(rag, label, source, user, body):
     _current_user_id.set(user["id"])
     model, question, stream, filters = generate_args(body)
     try:
@@ -1901,7 +1904,7 @@ def generate_rag(rag, label, user, body):
     meta = {"retrieval_elapsed_sec": round(retrieval_elapsed, 2), "retrieved": display_sources(passages), "label": label,
             "filters": filters, "pipeline": CARD_PIPELINE_VERSION}
     meta.update(extra)
-    return generate(model, prompt, stream, meta, "compare_" + label.split()[0].lower(), user["id"])
+    return generate(model, prompt, stream, meta, source, user["id"])
 
 
 def generate(model, prompt, stream, meta, source, user_id):

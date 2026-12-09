@@ -300,7 +300,7 @@ class HandleGenerateRagTests(unittest.TestCase):
         r = self._post(rag, {"model": "m", "prompt": "q"}, "/api/generate_modular", "server.modular_rag")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["sub_queries"], ["a", "b"])
-        self.assertEqual(r.json()["label"], "Modular RAG")
+        self.assertEqual(r.json()["label"], "Advanced RAG + Decomposition")
 
 
 class FilterParsingTests(unittest.TestCase):
@@ -728,12 +728,14 @@ class CaseEndpointTests(unittest.TestCase):
 class DoPostRoutingTests(unittest.TestCase):
     @patch("server.generate_rag", return_value={"response": "x"})
     def test_routes_each_card_to_its_rag(self, generate_rag):
-        for path, rag, label in (("/api/generate_naive", "naive_rag", "Naive RAG"),
-                                 ("/api/generate_advanced", "advanced_rag", "Advanced RAG"),
-                                 ("/api/generate_modular", "modular_rag", "Modular RAG")):
+        # the 4th card was renamed from "Modular RAG"; its llm_usage source stays compare_modular
+        for path, rag, label, source in (
+                ("/api/generate_naive", "naive_rag", "Naive RAG", "compare_naive"),
+                ("/api/generate_advanced", "advanced_rag", "Advanced RAG", "compare_advanced"),
+                ("/api/generate_modular", "modular_rag", "Advanced RAG + Decomposition", "compare_modular")):
             with self.subTest(path=path):
                 self.assertEqual(api().post(path, json={"model": "m", "prompt": "q"}).status_code, 200)
-                generate_rag.assert_called_with(getattr(server, rag), label, ANY, ANY)
+                generate_rag.assert_called_with(getattr(server, rag), label, source, ANY, ANY)
 
     def test_unknown_path_returns_404(self):
         self.assertEqual(api().post("/api/nope", json={}).status_code, 404)
