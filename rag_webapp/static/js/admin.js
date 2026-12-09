@@ -5,7 +5,7 @@
 import { escapeHtml, renderMarkdown } from './util.js';
 import { api } from './api.js';
 
-var NAMES = { nonrag: 'Non RAG', naive: 'Naive RAG', adv: 'Advanced RAG', mod: 'Modular RAG' };
+var NAMES = { nonrag: 'Non RAG', naive: 'Naive RAG', adv: 'Advanced RAG', mod: 'Advanced RAG + Decomposition' };
 var SCORES = [0, 1, 2, 3, 4, 5];
 // sequential blue, light -> dark (dataviz reference ramp); dark mode reads it the other way
 var RAMP = ['#cde2fb', '#9ec5f4', '#6da7ec', '#3987e5', '#256abf', '#184f95', '#0d366b'];
@@ -106,7 +106,11 @@ function renderMeanChart(s, keys) {
   });
   keys.forEach(function (k, i) {
     var c = s.per_card[k], cy = top + i * rowH + rowH / 2, bh = 18;
-    svg += '<text x="' + (labelW - 10) + '" y="' + (cy + 4) + '" text-anchor="end" font-size="13" fill="rgb(var(--c-on-surface))">' + escapeHtml(NAMES[k]) + '</text>';
+    // "Advanced RAG + Decomposition" is too wide for the label column: two lines, broken after the "+"
+    var parts = NAMES[k].split(/(?<=\+) /), lx = labelW - 10;
+    svg += '<text x="' + lx + '" y="' + (cy + 4 - (parts.length - 1) * 8) + '" text-anchor="end" font-size="13" fill="rgb(var(--c-on-surface))">'
+      + parts.map(function (p, j) { return '<tspan x="' + lx + '"' + (j ? ' dy="16"' : '') + '>' + escapeHtml(p) + '</tspan>'; }).join('')
+      + '</text>';
     if (c.mean == null) return;
     var w = Math.max(0, x(c.mean) - labelW), r = Math.min(4, w / 2);
     // rounded at the data end only, square on the baseline

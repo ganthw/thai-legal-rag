@@ -161,7 +161,7 @@
 <div class="bg-surface-container rounded-xl border border-outline-variant flex flex-col h-[600px] hover:border-primary transition-colors group">
 <div class="p-4 border-b border-outline-variant flex flex-wrap gap-2 justify-between items-center bg-surface-container-lowest rounded-t-xl">
 <div>
-<h2 class="font-headline-md text-headline-md text-on-surface">Modular RAG</h2>
+<h2 class="font-headline-md text-headline-md text-on-surface">Advanced RAG + Decomposition</h2>
 <p id="card-modrag-model" class="font-code-base text-code-base text-on-surface-variant" data-i18n="card.noModel">no model selected</p>
 </div>
 <div data-score-card="mod" class="flex items-center gap-1 flex-shrink-0"></div>
@@ -196,7 +196,7 @@
 <span class="font-label-caps text-label-caps text-on-surface-variant mr-1" data-i18n="chat.level">ระดับ RAG</span>
 <button type="button" data-preset="naive" aria-pressed="false" class="px-2.5 py-1 rounded-full border border-outline-variant bg-surface font-label-caps text-label-caps text-on-surface-variant hover:border-primary hover:text-primary transition-colors" title="ค้นแบบ dense อย่างเดียว" data-i18n-title="chat.preset.naive">Naive</button>
 <button type="button" data-preset="advanced" aria-pressed="false" class="px-2.5 py-1 rounded-full border border-outline-variant bg-surface font-label-caps text-label-caps text-on-surface-variant hover:border-primary hover:text-primary transition-colors" title="hybrid + rerank" data-i18n-title="chat.preset.advanced">Advanced</button>
-<button type="button" data-preset="modular" aria-pressed="false" class="px-2.5 py-1 rounded-full border border-outline-variant bg-surface font-label-caps text-label-caps text-on-surface-variant hover:border-primary hover:text-primary transition-colors" title="hybrid + rerank + แตกประเด็นย่อย" data-i18n-title="chat.preset.modular">Modular</button>
+<button type="button" data-preset="modular" aria-pressed="false" class="px-2.5 py-1 rounded-full border border-outline-variant bg-surface font-label-caps text-label-caps text-on-surface-variant hover:border-primary hover:text-primary transition-colors" title="hybrid + rerank + แตกประเด็นย่อย" data-i18n-title="chat.preset.modular">Advanced + Decomposition</button>
 <span class="mx-1 h-4 w-px bg-outline-variant"></span>
 <button type="button" data-module="router" aria-pressed="true" class="px-2.5 py-1 rounded-full border border-outline-variant bg-surface font-label-caps text-label-caps text-on-surface-variant hover:border-primary hover:text-primary transition-colors" title="ให้ LLM ตัดสินใจเองว่าข้อความนี้ต้องค้นคำพิพากษาหรือไม่" data-i18n-title="chat.mod.routerTitle" data-i18n="chat.mod.router">LLM ตัดสินใจค้นเอง</button>
 <button type="button" data-module="decompose" aria-pressed="true" class="px-2.5 py-1 rounded-full border border-outline-variant bg-surface font-label-caps text-label-caps text-on-surface-variant hover:border-primary hover:text-primary transition-colors" title="แตกคำถามเป็นประเด็นย่อย ค้นแยกทีละประเด็น" data-i18n-title="chat.mod.decomposeTitle" data-i18n="chat.mod.decompose">แตกประเด็นย่อย</button>
@@ -289,7 +289,7 @@
 <button id="filters-close" type="button" class="p-1 text-on-surface-variant hover:text-on-surface" aria-label="ปิด" data-i18n-aria-label="close"><span class="material-symbols-outlined">close</span></button>
 </div>
 <div class="flex-1 min-h-0 overflow-y-auto p-4 space-y-5 font-body-sm text-body-sm text-on-surface">
-<p id="filters-scope-note" class="text-on-surface-variant">มีผลกับการ์ด Naive, Advanced และ Modular RAG ตั้งแต่การกด SUBMIT ครั้งถัดไป ไม่มีผลกับ Non RAG</p>
+<p id="filters-scope-note" class="text-on-surface-variant">มีผลกับการ์ด Naive RAG, Advanced RAG และ Advanced RAG + Decomposition ตั้งแต่การกด SUBMIT ครั้งถัดไป ไม่มีผลกับ Non RAG</p>
 <section class="space-y-2">
 <h3 class="font-label-caps text-label-caps text-on-surface-variant" data-i18n="filters.yearHeading">ช่วงปี พ.ศ. ของคดี</h3>
 <div class="flex items-center gap-2">
@@ -310,7 +310,7 @@
 <select id="filter-top-k" class="w-full bg-surface text-on-surface border border-outline-variant rounded px-3 py-2 font-code-base text-code-base focus:border-primary focus:ring-1 focus:ring-primary h-[40px] cursor-pointer">
 <option value="" data-i18n="filters.topkDefault">ค่าเริ่มต้นของแต่ละการ์ด</option>
 </select>
-<p class="text-on-surface-variant" data-i18n="filters.topkHelp">ค่าเริ่มต้น: Naive 5 · Advanced 10 · Modular 3 ยิ่งมาก context ยิ่งยาวและตอบช้าลง จำกัดไว้สูงสุด 10 เพื่อไม่ให้ล้น context ของโมเดลขนาดเล็ก</p>
+<p class="text-on-surface-variant" data-i18n="filters.topkHelp">ค่าเริ่มต้น: Naive 5 · Advanced 10 · Advanced + Decomposition 3 ยิ่งมาก context ยิ่งยาวและตอบช้าลง จำกัดไว้สูงสุด 10 เพื่อไม่ให้ล้น context ของโมเดลขนาดเล็ก</p>
 </section>
 <p id="filters-error" class="hidden text-status-error font-code-base text-code-base"></p>
 </div>

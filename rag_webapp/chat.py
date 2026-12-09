@@ -9,7 +9,7 @@ Per message:
      มือเปล่าล่ะ" would retrieve nothing useful as-is). Router off = always
      search, with the message as typed.
   2. decomposition (module "decompose"): split the query into sub-issues,
-     each searched on its own -- the Modular RAG card's approach.
+     each searched on its own -- the Advanced RAG + Decomposition card's approach.
   3. retrieval per (sub-)query over the chunk index: dense only, or hybrid
      sparse+dense (module "hybrid"), optionally cross-encoder reranked
      (module "rerank"); pooled by best score per case, cut to top-k.
@@ -17,8 +17,8 @@ Per message:
      that doesn't search reuses the cases from the latest search in the
      conversation, so "อธิบายข้อ [2] เพิ่ม" still has its source text.
 
-All switches off = Naive RAG; hybrid+rerank = Advanced; everything on =
-Modular. Ollama and the retrievers are passed in, so this module stays
+All switches off = Naive RAG; hybrid+rerank = Advanced; hybrid+rerank+decompose =
+Advanced + Decomposition (the 4th card, once called Modular). Ollama and the retrievers are passed in, so this module stays
 testable without models.
 """
 import json
