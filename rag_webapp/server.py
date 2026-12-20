@@ -10,20 +10,21 @@ Web server for the CBR-Chatbot webui (FastAPI, run by uvicorn).
   the retriever + prompts already built in the sibling rag_pipeline/ project
   instead of re-implementing retrieval from scratch.
 - /api/generate_advanced wires up "Advanced RAG"
-  (chunking + hybrid sparse/dense fusion + cross-encoder reranking, top_k=10).
+  (chunking + hybrid sparse/dense fusion + cross-encoder reranking, top 5 cases).
 - /api/generate_modular wires up "Advanced RAG + Decomposition" (called
   "Modular RAG" up to v2.2.1): LLM query *decomposition*
   (not rag_pipeline's query_rewrite paraphrasing module) -- splits the question into
   sub-issues, runs hybrid+rerank independently per sub-issue, then keeps
-  only the global top-3 highest-reranked passages across all sub-issues for
-  generation.
+  only the global top-5 highest-reranked passages across all sub-issues for
+  generation. All three RAG cards hand the LLM the same number of cases
+  (CARD_TOP_K) so the comparison isolates the retrieval method.
   Advanced and Modular search the way the chat does (find_cases): the case
   numbers and มาตรา in the question, repeated records dropped, each case's
   headnote next to its matched chunk. Naive stays plain dense search. All
   share their chunk/sparse/reranker models via RetrievalModels.
 - The three RAG endpoints accept optional `filters` in the POST body:
   {"top_k": 1-10, "year_from": int, "year_to": int} -- how many cases go to
-  the LLM (default: each card's own) and a Buddhist-era range of decision
+  the LLM (default: CARD_TOP_K for every card) and a Buddhist-era range of decision
   years, applied inside retrieval (see rag_pipeline/src/retrieval/year_filter.py).
 - GET /api/health (public) reports db / index / llm status: 200 when all
   three are fine, else 503. It never loads the retrieval models itself.
@@ -436,8 +437,7 @@ def llm_unreachable_message(e):
     return f"Cannot reach Ollama at {OLLAMA_HOST} -- is `ollama serve` running? ({e})"
 
 
-# Filters from the webui (POST body `filters`). top_k is capped at Advanced
-# RAG's own 10: chunks average ~800 Thai chars, so many more would crowd the
+# Filters from the webui (POST body `filters`). top_k is capped at 10: chunks average ~800 Thai chars, so many more would crowd the
 # small generation models' context window.
 MAX_FILTER_TOP_K = 10
 FILTER_YEAR_MIN, FILTER_YEAR_MAX = 2400, 2700  # sanity bounds, B.E.; the corpus spans 2463-2569
@@ -481,6 +481,13 @@ def year_range_of(filters):
 
 
 NO_FILTERS = {"top_k": None, "year_from": None, "year_to": None}
+
+# How many cases every RAG card (Naive, Advanced, Advanced + Decomposition)
+# hands the LLM when the user picks no top-k: one number for all three, so a
+# rating difference comes from the retrieval method and not from how many
+# cases the model got to read (up to v2.2.2 it was 5 / 10 / 3). 5 = the chat's
+# default too, and few enough for the 4B model with a headnote per case.
+CARD_TOP_K = 5
 
 
 def display_sources(passages):
@@ -625,7 +632,7 @@ class NaiveRag:
         self._format_context_block = None
         self._prompt_template = None
 
-    DEFAULT_TOP_K = 5
+    DEFAULT_TOP_K = CARD_TOP_K
 
     def retrieve_and_build_prompt(self, question, gen_model, filters=NO_FILTERS):
         retrieval_models.ensure_chunk_dense()
@@ -649,8 +656,9 @@ naive_rag = NaiveRag()
 # card's retrieval or prompt changes, so answers from before and after can be
 # told apart. (none) = up to v2.1.0; 2 = Advanced/Modular search like the chat
 # (case numbers, มาตรา, repeats dropped, headnotes in the context); 3 = answers up
-# to 2048 tokens (was 768), no made-up มาตรา in Modular's sub-issues, more repeats caught.
-CARD_PIPELINE_VERSION = "3"
+# to 2048 tokens (was 768), no made-up มาตรา in Modular's sub-issues, more repeats caught;
+# 4 = every card hands the LLM CARD_TOP_K (5) cases by default (was Naive 5 / Advanced 10 / Adv+D 3).
+CARD_PIPELINE_VERSION = "4"
 HYBRID_RERANK = {"hybrid": True, "rerank": True}  # the chat's retrieval modules the two cards below use
 
 
@@ -700,12 +708,12 @@ def card_prompt(question, queries, modules, top_k, filters):
 
 class AdvancedRag:
     """Advanced RAG: hybrid (sparse + dense chunk fusion via RRF) +
-    cross-encoder reranking, top 10 -- the chat's retrieval with router and
+    cross-encoder reranking, top CARD_TOP_K -- the chat's retrieval with router and
     decomposition off, so it gets the chat's case numbers / มาตรา / repeat
     dropping / headnotes too (card_prompt). bge-reranker-v2-m3 scores every
     pooled candidate per query: ~1 s on the RunPod GPU, ~30-50 s locally on CPU."""
 
-    DEFAULT_TOP_K = 10
+    DEFAULT_TOP_K = CARD_TOP_K
 
     def retrieve_and_build_prompt(self, question, gen_model, filters=NO_FILTERS):
         return card_prompt(question, [question], HYBRID_RERANK, filters["top_k"] or self.DEFAULT_TOP_K, filters)
@@ -726,7 +734,7 @@ DECOMPOSE_PROMPT = """คุณเป็นผู้เชี่ยวชาญ�
 {{"sub_queries": ["...", "...", ...]}}"""
 
 MAX_SUB_QUERIES = 4
-MODULAR_FINAL_K = 3  # "รวมกันเฉพาะอันที่ได้คะแนนสูงๆ 3 อันดับแรก" -- global top-3 across all sub-issues
+MODULAR_FINAL_K = CARD_TOP_K  # global top-k across all sub-issues (3 up to v2.2.2)
 
 
 class ModularRag:
@@ -734,7 +742,7 @@ class ModularRag:
     (distinct facets to search for, not the query_rewrite paraphrasing module),
     each sub-issue runs through the same hybrid+rerank retrieval as
     AdvancedRag independently (a lighter rerank pool each when there are
-    several: chat.MULTI_QUERY_RERANK_POOL), then only the global top-3
+    several: chat.MULTI_QUERY_RERANK_POOL), then only the global top-5
     highest-reranked passages across every sub-issue are kept for generation
     -- the chat with the router off, case numbers / มาตรา / repeat dropping /
     headnotes included (card_prompt)."""
