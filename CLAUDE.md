@@ -65,10 +65,11 @@ src/retrieval/               dense, chunk_dense, sparse, hybrid_fusion, rerank, 
                              case_numbers.py = เลขคดีในคำถาม ("ฎีกาที่ 52/2567") → หาตรงตัว (ค้นแบบความหมายหาเลขคดีไม่เจอ)
                              สคริปต์ build: chunk_builder, build_chunk_embeddings, merge_chunk_embeddings, build_doc_sparse
                              (build เต็ม); update_index.py = rebuild แบบ incremental หลังข้อมูลเปลี่ยน (ใช้ตัวนี้)
+                             reranker อ่าน chunk พร้อม header เลขคดี + หมวดกฎหมาย (`rerank_text`) แบบเดียวกับตอน embed
                              headnote ยาว >1500 ตัวอักษร → แบ่งเป็นหลายส่วนซ้อนกัน id `<docid>_0_<k>`; dense ยุบเหลือ 1 ผล/คดี
 src/generation/              generate_answer.py, prompts.py, case_analysis.py (เทียบสำนวนกับฎีกา ข้างล่าง)
 worker/                      RunPod worker ตัวเดียว: query encoder (dense+sparse) + reranker + LLM (vLLM) — ดู deploy/runpod.md
-tests/                       76 tests (client RunPod, OCR, case_analysis, context block, มาตรา, เลขคดี)
+tests/                       78 tests (client RunPod, OCR, case_analysis, context block, มาตรา, เลขคดี)
 data/                        judgment_chunks.jsonl (550,704 chunks ตัดตามโครงสร้างคำพิพากษา), docid_index.json — ไม่อยู่ใน git
 embeddings/                  judgment_chunks_bge-m3-nitibench/ (~5.4GB), doc_sparse_bge-m3-nitibench/doc_sparse.npz (ฝั่ง lexical)
 ```
@@ -87,6 +88,7 @@ server.py        FastAPI (uvicorn ใน main()); route เป็น def ธร�
 chat.py          แชท: LLM router ตัดสินว่าต้องค้นไหม + เขียนคำค้นใหม่; โมดูล router/decompose/hybrid/rerank;
                  LLM ได้บทสรุปย่อของคดีคู่กับ chunk ที่ค้นเจอ; มาตราที่ผู้ใช้ระบุ = เติมผู้สมัครก่อน rerank (ไม่กรอง/ไม่ดันคะแนน);
                  เลขคดีที่ระบุ = ขึ้นอันดับแรกเสมอ (ไม่มีในฐานข้อมูล → บอก LLM ให้แจ้งตามจริง);
+                 หลายคำค้น (แตกประเด็น) = ผลัดกันเลือกทีละประเด็น (`take_turns`) ไม่เรียงคะแนนดิบข้ามคำค้น;
                  record ซ้ำ (เลขคดีเดียวกัน/เลขรวม "1131 - 1132" + headnote คล้ายกัน ≥90% หลังปรับชื่อกฎหมายให้เหมือนกัน) ตัดเหลือตัวเดียว (`drop_repeats`)
 cases.py         สำนวน: ตรวจชนิดไฟล์จากเนื้อไฟล์, อ่าน PDF/DOCX/TXT, สแกน → OCR, chunk + embed เบื้องหลัง,
                  **ลบไฟล์ต้นฉบับทันทีหลังอ่าน** เก็บแค่ข้อความ/chunk/vector
@@ -99,7 +101,7 @@ static/js/       ES modules (main.js เป็นทางเข้า; i18n.js 
 static/app.css   CSS ที่ build แล้ว (commit ไว้) — ซอร์สใน frontend/ (Tailwind 3.4.17): แก้แล้ว `npm run build` ในโฟลเดอร์นั้น
 manage_users.py  สร้าง/เปลี่ยนรหัสบัญชี, `admin <ชื่อ> [--off]`; backup_db.py (backup รายวัน); runpod_watchdog.py (ปลุก worker ที่ค้าง)
 requirements.txt / requirements-server.txt   dev / ที่เซิร์ฟเวอร์ติดตั้ง (pin ทุกตัว)
-tests/           unit tests 236 ตัว (~6 วิ, TestClient + db ชั่วคราว, ไม่ใช้ GPU/LLM จริง) + e2e_ui.py (Playwright, รันแยก)
+tests/           unit tests 240 ตัว (~6 วิ, TestClient + db ชั่วคราว, ไม่ใช้ GPU/LLM จริง) + e2e_ui.py (Playwright, รันแยก)
 ```
 
 API หลัก: `/api/auth/*`, `/api/health` (public: db/index/llm/version), `/api/generate{,_naive,_advanced,_modular}`
