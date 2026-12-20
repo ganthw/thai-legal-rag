@@ -3,7 +3,13 @@
 เวอร์ชันของเว็บ Thai Legal RAG (ตาม semver: MAJOR.MINOR.PATCH)
 แต่ละเวอร์ชันที่ปล่อยใช้มี commit "Release version X.Y.Z" + git tag `vX.Y.Z`
 
-## 2.2.4 — 2026-12-21
+## 2.2.5 — 2026-12-21
+
+- ทุกอย่างของ 2.2.4 (ข้างล่าง) + แก้ที่ทำให้ 2.2.4 ใช้บนเซิร์ฟเวอร์ไม่ได้: `rerank.rerank_text` import `chunk_builder` ซึ่งดึง `pythainlp`
+  (ใช้แค่ตอน build index ไม่ได้ติดตั้งบนเซิร์ฟเวอร์) → การ์ด Advanced ทั้ง 2 ใบและแชทตอบ 502; ย้าย `law_area_of` ไป `common/law_area.py`
+  (stdlib ล้วน) + test ที่ import reranker โดยไม่มี pythainlp
+
+## 2.2.4 — 2026-12-21 (rollback แล้ว — ใช้ 2.2.5)
 
 แก้ตามผลรีวิวเทียบ paper (ข้อ 3, 5, 6):
 - **ประเด็นย่อยผลัดกันเลือกคดี** (การ์ด Advanced + Decomposition และแชทที่แตกประเด็น): แต่ละรอบทุกประเด็นได้คดีอันดับดีสุดที่ยังไม่ถูกเลือก
