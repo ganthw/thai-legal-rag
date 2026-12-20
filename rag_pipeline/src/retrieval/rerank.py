@@ -35,7 +35,7 @@ def rerank_text(candidate):
     was embedded with ("<case_number> <law_area>: ", chunk_builder), so a
     chunk from the facts or a lower court still says which case and which
     area of law it belongs to."""
-    from retrieval.chunk_builder import law_area_of
+    from common.law_area import law_area_of  # not chunk_builder: that one needs pythainlp, which the server lacks
     header = " ".join(p for p in (candidate.get("case_number") or "", law_area_of(candidate.get("law"))) if p)
     return f"{header}: {candidate['text']}" if header else candidate["text"]
 
