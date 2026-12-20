@@ -85,6 +85,8 @@ CHAT_PROMPT = """คุณเป็นผู้ช่วยด้านกฎห
 WITH_CONTEXT_INSTRUCTIONS = """ตอบเรื่องกฎหมายโดยอ้างอิงจากคำพิพากษาศาลฎีกาในเอกสารอ้างอิงด้านล่างเท่านั้น
 ห้ามอ้างอิงมาตรากฎหมายหรือคำพิพากษาที่ไม่ปรากฏในเอกสารอ้างอิง
 หากเอกสารไม่เพียงพอต่อการตอบ ให้ระบุตรงๆ ว่า "ข้อมูลที่มีไม่เพียงพอ"
+คำพิพากษาแต่ละฉบับมีปี พ.ศ. กำกับ ฎีกาที่เก่ามากอาจใช้ตัวบท เลขมาตรา หรืออัตรา (เช่น ดอกเบี้ย ค่าปรับ) ที่ถูกแก้ไขหรือยกเลิกแล้ว และแนวคำวินิจฉัยอาจเปลี่ยนไปแล้ว
+เมื่ออ้างฎีกาให้ระบุปีของฎีกานั้นด้วย ห้ามกล่าวว่าตัวบทหรืออัตราในฎีกาเป็นกฎหมายที่ใช้อยู่ในปัจจุบัน และถ้าใช้ฎีกาเก่าเป็นหลักในการตอบ ให้เตือนผู้ใช้ให้ตรวจสอบตัวบทฉบับปัจจุบัน
 ระบุหมายเลขเอกสารอ้างอิง [1],[2],... ประกอบทุกข้อความที่มาจากเอกสาร
 แต่ละคดีอาจมี "บทสรุปย่อของคดี" (หลักที่ศาลวินิจฉัยทั้งคดี) และ "ส่วนที่ค้นเจอ" (ตอนหนึ่งของคำพิพากษาฉบับเต็ม)
 ใช้บทสรุปย่อเพื่อเข้าใจว่าคดีนั้นเรื่องอะไรและศาลตัดสินว่าอย่างไร ใช้ส่วนที่ค้นเจอสำหรับรายละเอียดที่ผู้ใช้ถาม
@@ -236,9 +238,11 @@ def named_cases(numbers, query, models):
 
 def retrieve(queries, modules, top_k, year_range, models, citations=()):
     """Cases for the chat, best first. `models` is server.retrieval_models.
-    Each query is searched on its own (dense or hybrid, reranked if on), then
-    pooled by the best score each case got across queries; `query` on each
-    result is the one it scored that best for.
+    Each query is searched on its own (dense or hybrid, reranked if on). One
+    query: its own order. Several (sub-issues): taken in turns (take_turns),
+    because each query's scores measure fit to a different question and can't
+    be compared across them -- by raw score one sub-issue could take every
+    place. `query` on each result is the query it was taken for.
 
     citations: [(code, มาตรา)] the user named (cited_sections). With rerank
     on, cases citing them are added to each query's pool -- never filtered
@@ -258,7 +262,7 @@ def retrieve(queries, modules, top_k, year_range, models, citations=()):
         pool = SINGLE_QUERY_RERANK_POOL if len(queries) == 1 else MULTI_QUERY_RERANK_POOL
     else:
         pool = top_k
-    pooled = {}
+    per_query = []
     for q in queries:
         if modules["hybrid"]:
             from retrieval.hybrid_fusion import hybrid_retrieve
@@ -273,10 +277,30 @@ def retrieve(queries, modules, top_k, year_range, models, citations=()):
                 cands = cands + cited_candidates(q, ctx, models.law_index, citations, extra,
                                                  exclude={c["docid"] for c in cands}, year_range=year_range)
             cands = rerank_candidates(q, cands, ctx.reranker)
-        for c in cands:
-            if c["docid"] not in pooled or c["score"] > pooled[c["docid"]]["score"]:
-                pooled[c["docid"]] = {**c, "query": q}
-    return sorted(pooled.values(), key=lambda c: -c["score"])[:top_k]
+        per_query.append([{**c, "query": q} for c in sorted(cands, key=lambda c: -c["score"])])
+    return take_turns(per_query, top_k)
+
+
+def take_turns(per_query, k):
+    """Up to k cases from several queries' ranked lists: each round, every
+    query adds its best case not taken yet; within a round the higher score
+    goes first. A case several queries found is taken once, in the earliest
+    round it reaches. Like case_analysis.interleave (precedents per issue)."""
+    out, taken = [], set()
+    pos = [0] * len(per_query)
+    while len(out) < k:
+        batch = []
+        for i, results in enumerate(per_query):
+            while pos[i] < len(results) and results[pos[i]]["docid"] in taken:
+                pos[i] += 1
+            if pos[i] < len(results):
+                batch.append(results[pos[i]])
+                taken.add(results[pos[i]]["docid"])
+                pos[i] += 1
+        if not batch:
+            break
+        out.extend(sorted(batch, key=lambda c: -c["score"]))
+    return out[:k]
 
 
 def drop_repeats(cands, record_of, k):

@@ -657,8 +657,10 @@ naive_rag = NaiveRag()
 # told apart. (none) = up to v2.1.0; 2 = Advanced/Modular search like the chat
 # (case numbers, มาตรา, repeats dropped, headnotes in the context); 3 = answers up
 # to 2048 tokens (was 768), no made-up มาตรา in Modular's sub-issues, more repeats caught;
-# 4 = every card hands the LLM CARD_TOP_K (5) cases by default (was Naive 5 / Advanced 10 / Adv+D 3).
-CARD_PIPELINE_VERSION = "4"
+# 4 = every card hands the LLM CARD_TOP_K (5) cases by default (was Naive 5 / Advanced 10 / Adv+D 3);
+# 5 = sub-issues take turns (chat.take_turns, not raw scores across them), the reranker reads each chunk
+# with its case number + area of law, answers name a case's year and don't present old law as current.
+CARD_PIPELINE_VERSION = "5"
 HYBRID_RERANK = {"hybrid": True, "rerank": True}  # the chat's retrieval modules the two cards below use
 
 

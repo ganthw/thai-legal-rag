@@ -467,6 +467,19 @@ class ChatRetrieveTests(unittest.TestCase):
         self.assertEqual(len(out), 2)
         self.assertEqual(len({c["docid"] for c in out}), 2)  # "shared" counted once
 
+    def test_sub_queries_take_turns_instead_of_raw_scores(self):
+        a = [_hit("a1", 0.99), _hit("a2", 0.98), _hit("a3", 0.97)]
+        b = [_hit("b1", 0.40), _hit("a1", 0.30), _hit("b2", 0.20)]
+        self.assertEqual([c["docid"] for c in chat_mod.take_turns([a, b], 5)], ["a1", "b1", "a2", "b2", "a3"])
+        self.assertEqual([c["docid"] for c in chat_mod.take_turns([a, b], 3)], ["a1", "b1", "a2"])
+        self.assertEqual(chat_mod.take_turns([[], []], 5), [])
+
+    def test_multi_query_result_names_its_query(self):
+        self.hybrid.side_effect = lambda q, ctx, pool_size, lexical, year_range: (
+            [_hit("x1", 0.9), _hit("x2", 0.8), _hit("x3", 0.7)] if q == "a" else [_hit("y1", 0.1)])
+        out = chat_mod.retrieve(["a", "b"], chat_mod.DEFAULT_MODULES, 3, None, self.models)
+        self.assertEqual([(c["docid"], c["query"]) for c in out], [("x1", "a"), ("y1", "b"), ("x2", "a")])
+
     def test_citations_add_candidates_before_rerank(self):
         mods = dict(chat_mod.DEFAULT_MODULES, decompose=False)
         out = chat_mod.retrieve(["q"], mods, 5, (2550, None), self.models, citations=[("ป.อ.", "341")])
@@ -489,6 +502,15 @@ class ChatRetrieveTests(unittest.TestCase):
         chat_mod.retrieve(["a", "b"], chat_mod.DEFAULT_MODULES, 5, None, self.models, citations=[(None, "420")])
         self.assertEqual(self.cited.call_count, 2)
         self.assertEqual(self.cited.call_args.args[4], chat_mod.MULTI_QUERY_CITED_POOL)
+
+
+class OldLawRuleTests(unittest.TestCase):
+    def test_every_answer_prompt_carries_the_old_law_rule(self):
+        from generation import prompts
+        for name, text in (("cards", prompts.GENERATION_SYSTEM_PROMPT), ("cards+headnote", prompts.GENERATION_WITH_HEADNOTE_PROMPT),
+                           ("chat", chat_mod.WITH_CONTEXT_INSTRUCTIONS)):
+            with self.subTest(name):
+                self.assertIn(prompts.OLD_LAW_RULE, text)
 
 
 class NamedCasesTests(unittest.TestCase):

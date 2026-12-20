@@ -30,10 +30,20 @@ class Reranker:
         torch.cuda.empty_cache()
 
 
+def rerank_text(candidate):
+    """What the reranker reads for a candidate: the chunk with the header it
+    was embedded with ("<case_number> <law_area>: ", chunk_builder), so a
+    chunk from the facts or a lower court still says which case and which
+    area of law it belongs to."""
+    from retrieval.chunk_builder import law_area_of
+    header = " ".join(p for p in (candidate.get("case_number") or "", law_area_of(candidate.get("law"))) if p)
+    return f"{header}: {candidate['text']}" if header else candidate["text"]
+
+
 def rerank_candidates(query, candidates, reranker):
     if not candidates:
         return candidates
-    texts = [c["text"] for c in candidates]
+    texts = [rerank_text(c) for c in candidates]
     scores = reranker.score(query, texts)
     reranked = []
     for c, s in zip(candidates, scores):
