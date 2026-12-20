@@ -28,7 +28,6 @@ Usage:
 """
 import json
 import os
-import re
 import sys
 import time
 
@@ -37,19 +36,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import config  # noqa: E402
 from common.io_utils import iter_judgments  # noqa: E402
 from common.judgment_chunker import chunk_judgment  # noqa: E402
+from common.law_area import law_area_of  # noqa: E402
 
 HEADNOTE_CAP = 1500      # chars per headnote chunk (~450 tokens; the longest headnote is ~5,800 tokens)
 HEADNOTE_OVERLAP = 200   # chars a continuation part repeats, so a sentence cut at a part's end is whole in the next
-
-LAW_AREA_RE = re.compile(r"^(.*?)\s*มาตรา")
-
-
-def law_area_of(law_text):
-    if not law_text:
-        return ""
-    m = LAW_AREA_RE.match(law_text.strip())
-    return m.group(1).strip() if m else ""
-
 
 def split_headnote(text, cap=HEADNOTE_CAP, overlap=HEADNOTE_OVERLAP):
     """[(start, end)] spans covering text: each at most `cap` chars, ending at
