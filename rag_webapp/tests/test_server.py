@@ -424,6 +424,12 @@ class CardSearchTests(unittest.TestCase):
         _, passages, _ = server.AdvancedRag().retrieve_and_build_prompt("q", "m", server.NO_FILTERS)
         self.assertEqual(len(passages), server.AdvancedRag.DEFAULT_TOP_K)
 
+    def test_every_card_defaults_to_the_same_top_k(self, retrieve, named):
+        """One default for all three RAG cards, so ratings compare retrieval methods, not context sizes."""
+        self.assertEqual({server.NaiveRag.DEFAULT_TOP_K, server.AdvancedRag.DEFAULT_TOP_K, server.MODULAR_FINAL_K},
+                         {server.CARD_TOP_K})
+        self.assertEqual(server.CARD_TOP_K, 5)
+
     def test_drops_repeats(self, retrieve, named):
         retrieve.return_value = [_hit("1", 0.9, "5/2560"), _hit("2", 0.8, "5/2560"), _hit("3", 0.7), _hit("4", 0.6)]
         _, passages, _ = server.AdvancedRag().retrieve_and_build_prompt("q", "m", dict(server.NO_FILTERS, top_k=3))
