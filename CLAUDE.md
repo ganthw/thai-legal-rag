@@ -1,7 +1,8 @@
 # CLAUDE.md — ภาพรวมโปรเจกต์นี้
 
 เว็บค้นและเทียบคำพิพากษาศาลฎีกาไทย ("ฎีกา") ด้วย RAG — **dataset ดิบ 1 ชุด + โค้ด 3 โฟลเดอร์ที่ต่อกันเป็นชั้น**
-+ โฟลเดอร์ `deploy/` สำหรับเอาขึ้นเซิร์ฟเวอร์ — **LIVE ที่ https://<server-ip-dashed>.sslip.io** (Hetzner + RunPod)
++ โฟลเดอร์ `deploy/` สำหรับเอาขึ้นเซิร์ฟเวอร์ — **พักโปรเจกต์ตั้งแต่ 2026-12-21: ลบเซิร์ฟเวอร์ Hetzner (ทั้ง project) แล้ว**
+(เคย LIVE 2026-10-21 → 2026-12-21 บน Hetzner + RunPod, release สุดท้าย v2.2.5; backup `app.db` เก็บนอก repo)
 
 ```
 judgments_json/      dataset ดิบ 113,882 คดี (ไม่อยู่ใน git, ห้ามแก้มือ/ลบ — อัปเดตด้วย sync_judgments.py เท่านั้น)
@@ -127,7 +128,11 @@ auth/health/models ต้องล็อกอิน; กด STOP = ปิด st
 (ไม่ได้แจกใคร): หน้าเว็บ, ล็อกอิน, การ์ด 4 ใบพร้อมกัน, stream, แชท, ดูคดี, สำนวน (อัป → ค้น → เทียบฎีกา), OCR; ลบของที่สร้างเอง;
 worker เย็นการ์ดแรกรอ ~3.5 นาที, OCR worker เย็นรอ ~7 นาที
 
-## Production — Hetzner + RunPod
+## Production — Hetzner + RunPod (ประวัติ — เซิร์ฟเวอร์ถูกลบ 2026-12-21)
+
+> ไม่มีเซิร์ฟเวอร์แล้ว: ห้ามรัน `deploy.sh` / `smoke.py` / ssh ไป IP เดิม — กลับมาทำต่อ = ตั้งเครื่องใหม่ตาม `deploy/server-setup.md`
+> (IP และ URL ใหม่) แล้วอัป backup `app.db` ล่าสุดขึ้นไป; RunPod endpoint ยังอยู่ (min workers 0 ไม่มีงาน = ไม่เสียเงิน)
+> ข้อมูลด้านล่างคือสภาพตอนที่ยัง LIVE
 
 - **เว็บ**: Hetzner CAX31 `thai-legal-rag` (Arm64, 16GB), IP `<server-ip>` — `ssh -i ~/.ssh/id_ed25519_hetzner rag@<server-ip>`
   (key นี้มีอยู่แล้ว อย่าสร้างใหม่); ssh ด้วย key เท่านั้น แต่ root ยังเข้าด้วย key ได้ (`PermitRootLogin without-password`)
